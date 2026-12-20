@@ -41,12 +41,20 @@ Install once with `uv tool install .` or `pipx install .` (pure Python 3.11+, ze
 
 ```bash
 # Scan a task/author/source.ext folder (or manifest) in one step
-workhorse scan data/export --output reports/export
+workhorse scan data/export --output reports/export --cache .workhorse-cache.sqlite --workers auto
 
 # Launch the interactive web app with live threshold re-projection,
-# side-by-side excerpts, review triage, and ZIP evidence packet export
-workhorse serve data/export --workspace reviews/export.json --open
+# side-by-side excerpts, concurrent SQLite review triage, and ZIP packet export
+workhorse serve data/export --workspace reviews/export.sqlite --cache .workhorse-cache.sqlite --open
+
+# Or start standalone and upload export/baseline .zip files directly in the browser
+workhorse serve --workspace reviews/export.sqlite --open
 ```
+
+- `--cache <path>` (or `WORKHORSE_CACHE`) persists tokenized/winnowed analysis in a safe SQLite WAL cache (zlib + JSON, isolated by Python minor version) so restarts and incremental scans skip unchanged files.
+- `--workers <N|auto>` parallelizes cold parsing across worker processes when scanning large batches (`>= 64` uncached files).
+- Review workspaces ending in `.sqlite`, `.sqlite3`, or `.db` use SQLite WAL mode for safe concurrent multi-reviewer updates across CLI and web UI; `.json` remains supported for single-writer workspaces.
+- `workhorse serve` also exposes `POST /api/upload` and `POST /api/baseline` for validated `.zip` archives (up to 25 MiB compressed / 50 MiB uncompressed, rejecting symlinks, path traversal, and HTML error pages).
 
 For reports with more than 150 pairs, `report.html` automatically switches to
 a compact paginated viewer with client-side search, sorting, and category filters.
