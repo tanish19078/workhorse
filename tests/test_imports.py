@@ -37,7 +37,12 @@ class ImportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as other:
             target = Path(other) / "secret.py"
             target.write_text("secret", encoding="utf-8")
-            (self.root / "escape.py").symlink_to(target)
+            try:
+                (self.root / "escape.py").symlink_to(target)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("Symlink privilege not available on Windows")
+                raise
             with self.assertRaisesRegex(ValueError, "beneath"):
                 load_manifest(self.manifest([{**self.row, "path": "escape.py"}]))
 

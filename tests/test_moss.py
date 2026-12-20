@@ -104,7 +104,13 @@ class MossTests(unittest.TestCase):
     def test_symlink_escape_rejected(self):
         self.stage()
         staged=self.output/'g0001/s000001.py'
-        staged.unlink(); staged.symlink_to(self.root/'a.py')
+        staged.unlink()
+        try:
+            staged.symlink_to(self.root/'a.py')
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Symlink privilege not available on Windows")
+            raise
         with self.assertRaisesRegex(ValueError,'escaped'):
             import_index(self.plan,'g0001',self.html,URL)
 
