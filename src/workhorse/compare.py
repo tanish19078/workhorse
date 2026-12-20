@@ -1,4 +1,4 @@
-"""Indexed candidate discovery with cached features, parallel parsing, and fast projection."""
+"""Indexed candidate discovery with cached features, precision guards, and fast projection."""
 
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
@@ -27,6 +27,18 @@ _BROAD_CAUTION = (
     "Broad retrieval only: this pair did not meet the selected binding-aware criteria. "
     "Its score and excerpts use flattened identifiers; inspect variable relationships and parser diagnostics."
 )
+
+PRESETS: dict[str, dict] = {
+    "balanced": {},
+    "strict": {
+        "threshold": 0.6, "min_shared": 5, "min_retained": 6, "min_match_tokens": 25,
+        "min_jaccard": 0.3, "min_rarity": 0.5, "common_fraction": 0.6, "ignore_imports": True,
+    },
+    "high-precision": {
+        "threshold": 0.7, "min_shared": 7, "min_retained": 8, "min_match_tokens": 35,
+        "min_jaccard": 0.4, "min_rarity": 0.65, "common_fraction": 0.5, "ignore_imports": True,
+    },
+}
 
 
 def resolve_workers(workers: int | str = 1) -> int:
@@ -57,23 +69,44 @@ class Options:
     corpus_filter: bool = True
     normalization: str = "relationships"
     broad_retrieval: bool = True
+    min_retained: int = 1
+    min_jaccard: float = 0.0
+    min_rarity: float = 0.0
+    min_match_tokens: int = 0
+    ignore_imports: bool = False
 
     def validate(self):
         if self.normalization not in ("relationships", "raw", "legacy"):
             raise ValueError("Unknown normalization mode")
         if not 0 <= self.threshold <= 1 or not 0 < self.common_fraction <= 1:
             raise ValueError("Threshold must be in [0, 1]; common fraction in (0, 1]")
-        if any(v < 1 for v in (self.min_tokens, self.min_shared, self.k, self.window,
-                               self.max_candidates, self.max_posting)):
+        if not 0 <= self.min_jaccard <= 1 or not 0 <= self.min_rarity <= 1:
+            raise ValueError("Jaccard and rarity thresholds must be in [0, 1]")
+        if any(v < 1 for v in (self.min_tokens, self.min_shared, self.min_retained, self.k,
+                               self.window, self.max_candidates, self.max_posting)):
             raise ValueError("Token, fingerprint and capacity limits must be positive")
+        if self.min_match_tokens < 0:
+            raise ValueError("Minimum match tokens must be nonnegative")
+        if not isinstance(self.ignore_imports, bool):
+            raise ValueError("ignore_imports must be a boolean")
 
 
-def _analyze_batch(batch: list[tuple[str, str, str, int, int, bool, bool]]) -> list[tuple]:
+def options_for_preset(preset: str = "balanced", **overrides) -> Options:
+    """Build validated Options from a named precision preset with explicit overrides."""
+    if preset not in PRESETS:
+        raise ValueError(f"Unknown precision preset: {preset}")
+    merged = {**PRESETS[preset], **{k: v for k, v in overrides.items() if v is not None}}
+    opts = Options(**merged)
+    opts.validate()
+    return opts
+
+
+def _analyze_batch(batch: list[tuple[str, str, str, int, int, bool, bool, bool]]) -> list[tuple]:
     """Top-level picklable worker analyzing a chunk of submissions."""
     out = []
-    for sha, source, lang, k, window, need_rel, need_leg in batch:
+    for sha, source, lang, k, window, need_rel, need_leg, ignore_imports in batch:
         rel_vals, leg_vals, raw_vals, lines, declined = tokenize_views(
-            source, lang, need_relationships=need_rel, need_legacy=need_leg,
+            source, lang, need_relationships=need_rel, need_legacy=need_leg, ignore_imports=ignore_imports,
         )
         rel_fp = fingerprints_from_values(rel_vals, k, window) if (need_rel and not declined) else {}
         leg_fp = fingerprints_from_values(leg_vals, k, window) if need_leg else {}
@@ -119,20 +152,15 @@ class _Analyzed:
 
 
 def _analyze_all(
-    items: list[Submission],
-    digests: list[str],
-    k: int,
-    window: int,
-    need_rel: bool,
-    need_leg: bool,
-    *,
-    workers: int = 1,
-    cache_path: Path | None = None,
+    items: list[Submission], digests: list[str], k: int, window: int,
+    need_rel: bool, need_leg: bool, *, ignore_imports: bool = False,
+    workers: int = 1, cache_path: Path | None = None,
 ) -> list[_Analyzed]:
     """Resolve analyses via memory cache -> SQLite disk cache -> optional worker pool."""
     if not items:
         return []
-    mem_keys = [(sha, item.language, k, window, need_rel, need_leg) for item, sha in zip(items, digests)]
+    mem_keys = [(sha, item.language, k, window, need_rel, need_leg, ignore_imports)
+                for item, sha in zip(items, digests)]
     resolved: dict[tuple, _Analyzed] = {}
     misses: dict[tuple, tuple[str, Submission, str]] = {}
     with _CACHE_LOCK:
@@ -141,7 +169,7 @@ def _analyze_all(
             if cached is not None:
                 resolved[mkey] = cached
             elif mkey not in misses:
-                misses[mkey] = (sha, item, make_cache_key(sha, item.language, k, window, need_rel, need_leg))
+                misses[mkey] = (sha, item, make_cache_key(sha, item.language, k, window, need_rel, need_leg, ignore_imports))
 
     disk_cache = AnalysisCache(cache_path) if cache_path is not None else None
     new_entries: dict[tuple, _Analyzed] = {}
@@ -159,7 +187,7 @@ def _analyze_all(
     if misses:
         miss_keys = list(misses.keys())
         tasks = [
-            (misses[mk][0], misses[mk][1].source, misses[mk][1].language, k, window, need_rel, need_leg)
+            (misses[mk][0], misses[mk][1].source, misses[mk][1].language, k, window, need_rel, need_leg, ignore_imports)
             for mk in miss_keys
         ]
         if workers > 1 and len(tasks) >= 64:
@@ -283,13 +311,14 @@ def _build_group_state(submissions, analyzed, baseline_hashes, options: Options,
     return group_data, diagnostics, total, shift, low_mask
 
 
-def _baseline_hashes(baselines, base_digests, k: int, window: int, mode: str, *, workers: int = 1, cache_path: Path | None = None):
+def _baseline_hashes(baselines, base_digests, k: int, window: int, mode: str,
+                     *, ignore_imports: bool = False, workers: int = 1, cache_path: Path | None = None):
     hashes = defaultdict(set)
     if not baselines:
         return hashes
     entries = _analyze_all(
         baselines, base_digests, k, window, mode == "relationships", mode == "legacy",
-        workers=workers, cache_path=cache_path,
+        ignore_imports=ignore_imports, workers=workers, cache_path=cache_path,
     )
     for item, entry in zip(baselines, entries):
         if entry.declined and (mode == "relationships" or not entry.raw_vals):
@@ -323,8 +352,10 @@ class CorpusIndex:
         for gi, (_, _, _, _, _, ret_len, _, counts) in enumerate(gdata):
             for pair_int, count in counts.items():
                 i, j = pair_int >> shift, pair_int & low_mask
-                cont = count / min(ret_len[i], ret_len[j])
-                row = (pair_int, i, j, count, cont, gi)
+                min_ret = min(ret_len[i], ret_len[j])
+                cont = count / min_ret
+                jacc = count / (ret_len[i] + ret_len[j] - count)
+                row = (pair_int, i, j, count, cont, gi, min_ret, jacc)
                 rows.append(row)
                 lookup[pair_int] = row
         rows.sort(key=lambda r: (-round(r[4], 6), -r[3], self.submissions[r[1]].id, self.submissions[r[2]].id))
@@ -333,7 +364,7 @@ class CorpusIndex:
     def _get_table(self, options: Options) -> dict:
         key = (options.k, options.window, options.min_tokens, options.common_fraction,
                options.max_posting, options.max_candidates, options.corpus_filter,
-               options.normalization, options.broad_retrieval)
+               options.normalization, options.broad_retrieval, options.ignore_imports)
         with self._lock:
             if key in self._tables:
                 return self._tables[key]
@@ -342,11 +373,11 @@ class CorpusIndex:
         analyzed = _analyze_all(
             self.submissions, self._digests, options.k, options.window,
             mode == "relationships", mode == "legacy" or do_broad,
-            workers=self.workers, cache_path=self.cache_path,
+            ignore_imports=options.ignore_imports, workers=self.workers, cache_path=self.cache_path,
         )
         base_hashes = _baseline_hashes(
             self.baselines, self._base_digests, options.k, options.window, mode,
-            workers=self.workers, cache_path=self.cache_path,
+            ignore_imports=options.ignore_imports, workers=self.workers, cache_path=self.cache_path,
         )
         gdata, diag, cand_total, shift, low_mask = _build_group_state(
             self.submissions, analyzed, base_hashes, options, mode, self._groups, self._author_ids,
@@ -360,7 +391,7 @@ class CorpusIndex:
             bopts = replace(options, normalization="legacy", broad_retrieval=False, max_candidates=remaining)
             bbase = _baseline_hashes(
                 self.baselines, self._base_digests, options.k, options.window, "legacy",
-                workers=self.workers, cache_path=self.cache_path,
+                ignore_imports=options.ignore_imports, workers=self.workers, cache_path=self.cache_path,
             )
             bgdata, retrieval_groups, broad_total, bshift, bmask = _build_group_state(
                 self.submissions, analyzed, bbase, bopts, "legacy", self._groups, self._author_ids,
@@ -376,53 +407,107 @@ class CorpusIndex:
         table = {"mode": mode, "do_broad": do_broad, "analyzed": analyzed, "gdata": gdata, "bgdata": bgdata,
                  "p1_rows": p1_rows, "p2_rows": p2_rows, "p1_lookup": p1_lookup, "p2_lookup": p2_lookup,
                  "diag": diag, "retrieval_groups": retrieval_groups, "cand_total": cand_total,
-                 "broad_total": broad_total, "shift": shift, "meta": meta, "pair_metrics": {}, "base_findings": {}}
+                 "broad_total": broad_total, "shift": shift, "meta": meta,
+                 "pair_metrics": {}, "span_stats": {}, "base_findings": {}}
         with self._lock:
             self._tables[key] = table
         return table
 
+    def _pair_metrics(self, table: dict, row: tuple, is_broad: bool):
+        pair_int, i, j, count, _, gi, _, jacc = row
+        memo_key = (is_broad, pair_int)
+        metrics = table["pair_metrics"].get(memo_key)
+        if metrics is not None:
+            return metrics
+        _, _, _, weights, retained, _, weight_sum, _ = (table["bgdata"] if is_broad else table["gdata"])[gi]
+        analyzed = table["analyzed"]
+        left_s, right_s = retained[i], retained[j]
+        shared = (left_s & right_s) if len(left_s) <= len(right_s) else (right_s & left_s)
+        raw_weighted = sum(weights[h] for h in shared) / min(weight_sum[i], weight_sum[j])
+        rl, rr = analyzed[i].raw_keys(), analyzed[j].raw_keys()
+        raw_c = ((len(rl & rr) if len(rl) <= len(rr) else len(rr & rl)) / min(len(rl), len(rr))) if rl and rr else 0.0
+        metrics = (jacc, raw_c, raw_weighted)
+        table["pair_metrics"][memo_key] = metrics
+        return metrics
+
+    def _passes_guards(self, table: dict, row: tuple, options: Options, *, is_broad: bool) -> bool:
+        pair_int, i, j, count, cont, gi, min_ret, jacc = row
+        if row[4] < options.threshold or count < options.min_shared:
+            return False
+        if min_ret < options.min_retained or jacc < options.min_jaccard:
+            return False
+        if options.min_rarity > 0.0:
+            _, _, raw_weighted = self._pair_metrics(table, row, is_broad)
+            if raw_weighted < options.min_rarity:
+                return False
+        if options.min_match_tokens > 0:
+            memo_key = (is_broad, pair_int)
+            stats = table["span_stats"].get(memo_key)
+            if stats is None:
+                mode = "legacy" if is_broad else table["mode"]
+                _, _, _, _, retained, _, _, _ = (table["bgdata"] if is_broad else table["gdata"])[gi]
+                left_s, right_s = retained[i], retained[j]
+                shared = (left_s & right_s) if len(left_s) <= len(right_s) else (right_s & left_s)
+                analyzed, sub_i, sub_j = table["analyzed"], self.submissions[i], self.submissions[j]
+                va, fa = analyzed[i].view(mode)
+                vb, fb = analyzed[j].view(mode)
+                spans = _evidence(analyzed[i].source_lines(sub_i.source), analyzed[j].source_lines(sub_j.source),
+                                  va, vb, analyzed[i].lines, analyzed[j].lines, fa, fb, shared, options.k)
+                stats = (max((s["tokens"] for s in spans), default=0), sum(s["tokens"] for s in spans))
+                table["span_stats"][memo_key] = stats
+            if stats[0] < options.min_match_tokens:
+                return False
+        return True
+
     def _materialize(self, table: dict, row: tuple, options: Options, *, is_broad: bool, include_evidence: bool) -> dict:
-        pair_int, i, j, count, cont, gi = row
+        pair_int, i, j, count, cont, gi, min_ret, _ = row
         memo_key = (is_broad, pair_int)
         if not include_evidence:
             cached = table["base_findings"].get(memo_key)
             if cached is not None:
                 return {**cached}
         mode = "legacy" if is_broad else table["mode"]
-        task, language, n_auth, weights, retained, ret_len, weight_sum, _ = (table["bgdata"] if is_broad else table["gdata"])[gi]
+        task, language, n_auth, _, retained, ret_len, _, _ = (table["bgdata"] if is_broad else table["gdata"])[gi]
         analyzed, sub_i, sub_j = table["analyzed"], self.submissions[i], self.submissions[j]
-        metrics = table["pair_metrics"].get(memo_key)
-        shared = None
-        if metrics is None or include_evidence:
-            left_s, right_s = retained[i], retained[j]
-            shared = (left_s & right_s) if len(left_s) <= len(right_s) else (right_s & left_s)
-        if metrics is None:
-            jaccard = round(count / (ret_len[i] + ret_len[j] - count), 6)
-            weighted = round(sum(weights[h] for h in shared) / min(weight_sum[i], weight_sum[j]), 6)
-            rl, rr = analyzed[i].raw_keys(), analyzed[j].raw_keys()
-            raw_c = round((len(rl & rr) if len(rl) <= len(rr) else len(rr & rl)) / min(len(rl), len(rr)), 6) if rl and rr else 0.0
-            metrics = (jaccard, raw_c, weighted)
-            table["pair_metrics"][memo_key] = metrics
-        jaccard, raw_c, weighted = metrics
+        jacc, raw_c, raw_weighted = self._pair_metrics(table, row, is_broad)
         spans = []
         if include_evidence:
+            left_s, right_s = retained[i], retained[j]
+            shared = (left_s & right_s) if len(left_s) <= len(right_s) else (right_s & left_s)
             va, fa = analyzed[i].view(mode)
             vb, fb = analyzed[j].view(mode)
             spans = _evidence(analyzed[i].source_lines(sub_i.source), analyzed[j].source_lines(sub_j.source),
                               va, vb, analyzed[i].lines, analyzed[j].lines, fa, fb, shared, options.k)
+            longest_span = max((s["tokens"] for s in spans), default=0)
+            total_tokens = sum(s["tokens"] for s in spans)
+            table["span_stats"][memo_key] = (longest_span, total_tokens)
+        else:
+            longest_span, total_tokens = table["span_stats"].get(memo_key, (0, 0))
         cautions = [_BROAD_CAUTION] if is_broad else []
         if n_auth < 10:
             cautions.append("Small author corpus: fingerprint rarity is not a reliable population baseline.")
-        if min(ret_len[i], ret_len[j]) < 10:
+        if min_ret < 10:
             cautions.append("Few distinct retained fingerprints: a high percentage may describe little code.")
-        if spans and max(s["tokens"] for s in spans) < 30:
+        if spans and longest_span < 30:
             cautions.append("Only short representative matches; inspect whether the algorithm forces this structure.")
+        if jacc < 0.25 and cont >= 0.5:
+            cautions.append("Asymmetric match (low Jaccard): a small subset matches inside a much larger file.")
+        if n_auth >= 5 and (cont - raw_weighted) >= 0.15:
+            cautions.append("Boilerplate-heavy match: rarity-weighted containment is notably lower than containment.")
+        distinctive = round(min(1.0, max(0.0, cont * raw_weighted * min(1.0, min_ret / 10.0))), 6)
         result = {
             "left": sub_i.id, "right": sub_j.id, "task": task, "language": language,
-            "containment": round(cont, 6), "jaccard": jaccard, "shared_fingerprints": count,
+            "containment": round(cont, 6), "jaccard": round(jacc, 6), "shared_fingerprints": count,
             "left_fingerprints": ret_len[i], "right_fingerprints": ret_len[j],
-            "signals": {"raw_containment": raw_c, "rarity_weighted_containment": weighted,
-                        "rarity_basis_authors": n_auth, "longest_representative_span": max((s["tokens"] for s in spans), default=0)},
+            "signals": {
+                "raw_containment": round(raw_c, 6),
+                "rarity_weighted_containment": round(raw_weighted, 6),
+                "rarity_basis_authors": n_auth,
+                "longest_representative_span": longest_span,
+                "min_retained_fingerprints": min_ret,
+                "total_matched_tokens": total_tokens,
+                "distinctive_score": distinctive,
+            },
             "cautions": cautions, "evidence": spans,
             "category": "broad_candidate" if is_broad else "review_flag", "evidence_normalization": mode,
         }
@@ -434,15 +519,12 @@ class CorpusIndex:
     def project(self, options: Options = Options(), *, include_evidence: bool = True) -> dict:
         options.validate()
         table = self._get_table(options)
-        th, ms = options.threshold, options.min_shared
-        cutoff = th - 1e-6
+        cutoff = options.threshold - 1e-6
         findings, flagged_int = [], set()
         for row in table["p1_rows"]:
             if round(row[4], 6) < cutoff:
                 break
-            if row[4] < th:
-                continue
-            if row[3] >= ms:
+            if self._passes_guards(table, row, options, is_broad=False):
                 flagged_int.add(row[0])
                 findings.append(self._materialize(table, row, options, is_broad=False, include_evidence=include_evidence))
         additional = []
@@ -450,9 +532,7 @@ class CorpusIndex:
             for row in table["p2_rows"]:
                 if round(row[4], 6) < cutoff:
                     break
-                if row[4] < th:
-                    continue
-                if row[3] >= ms and row[0] not in flagged_int:
+                if row[0] not in flagged_int and self._passes_guards(table, row, options, is_broad=True):
                     additional.append(self._materialize(table, row, options, is_broad=True, include_evidence=include_evidence))
         interp = _INTERPRETATION
         if table["do_broad"]:
@@ -477,11 +557,11 @@ class CorpusIndex:
         table = self._get_table(options)
         pair_int = (i << table["shift"]) | j
         row = table["p1_lookup"].get(pair_int)
-        if row is not None and row[3] >= options.min_shared and row[4] >= options.threshold:
+        if row is not None and self._passes_guards(table, row, options, is_broad=False):
             return self._materialize(table, row, options, is_broad=False, include_evidence=True)
         if table["do_broad"]:
             row = table["p2_lookup"].get(pair_int)
-            if row is not None and row[3] >= options.min_shared and row[4] >= options.threshold:
+            if row is not None and self._passes_guards(table, row, options, is_broad=True):
                 return self._materialize(table, row, options, is_broad=True, include_evidence=True)
         raise ValueError("Pair does not meet the selected thresholds")
 

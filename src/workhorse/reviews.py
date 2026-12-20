@@ -111,7 +111,11 @@ def load_report(path: Path, *, with_digest: bool = False):
             sig = f["signals"]
             if not isinstance(sig, dict) or not all(_unit(sig.get(k)) for k in ("raw_containment", "rarity_weighted_containment")):
                 raise ValueError("Invalid comparison signal score")
+            if "distinctive_score" in sig and not _unit(sig["distinctive_score"]):
+                raise ValueError("Invalid comparison signal score")
             if not all(_nint(sig.get(k)) for k in ("rarity_basis_authors", "longest_representative_span")):
+                raise ValueError("Invalid comparison signal count")
+            if any(k in sig and not _nint(sig[k]) for k in ("total_matched_tokens", "min_retained_fingerprints")):
                 raise ValueError("Invalid comparison signal count")
         for blk in f["evidence"]:
             if not isinstance(blk, dict) or type(blk.get("tokens")) is not int or blk["tokens"] < 1:
