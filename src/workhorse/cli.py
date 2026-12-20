@@ -8,7 +8,7 @@ import sys
 import webbrowser
 
 from . import __version__
-from .compare import Options, compare
+from .compare import Options, compare, options_for_preset
 from .coverage import coverage
 from .evaluation import evaluate
 from .experiments import compare_configs
@@ -27,14 +27,21 @@ def _add_perf_options(p: argparse.ArgumentParser) -> None:
 def _add_compare_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--output", type=Path, default=Path("reports"))
     p.add_argument("--baseline", type=Path, help="Manifest of known allowed templates")
-    p.add_argument("--threshold", type=float, default=0.5, help="Minimum containment (default: 0.5)")
-    p.add_argument("--normalization", choices=("relationships", "raw", "legacy"), default="relationships")
-    p.add_argument("--no-broad-retrieval", dest="broad_retrieval", action="store_false")
-    p.add_argument("--min-tokens", type=int, default=30); p.add_argument("--min-shared", type=int, default=3)
-    p.add_argument("--k", type=int, default=9); p.add_argument("--window", type=int, default=4)
-    p.add_argument("--common-fraction", type=float, default=0.8)
-    p.add_argument("--max-candidates", type=int, default=100_000); p.add_argument("--max-posting", type=int, default=500)
-    p.add_argument("--no-corpus-filter", dest="corpus_filter", action="store_false")
+    p.add_argument("--preset", choices=("balanced", "strict", "high-precision"), default="balanced",
+                   help="Precision profile; explicit flags override preset defaults")
+    p.add_argument("--threshold", type=float, default=None, help="Minimum containment (default: 0.5)")
+    p.add_argument("--normalization", choices=("relationships", "raw", "legacy"), default=None)
+    p.add_argument("--no-broad-retrieval", dest="broad_retrieval", action="store_false", default=None)
+    p.add_argument("--min-tokens", type=int, default=None); p.add_argument("--min-shared", type=int, default=None)
+    p.add_argument("--min-retained", type=int, default=None, help="Minimum distinct retained fingerprints on smaller file")
+    p.add_argument("--min-jaccard", type=float, default=None, help="Minimum Jaccard similarity in [0, 1]")
+    p.add_argument("--min-rarity", type=float, default=None, help="Minimum rarity-weighted containment in [0, 1]")
+    p.add_argument("--min-match-tokens", type=int, default=None, help="Minimum longest contiguous matched span in tokens")
+    p.add_argument("--ignore-imports", action="store_true", default=None, help="Strip import/include/package/using boilerplate")
+    p.add_argument("--k", type=int, default=None); p.add_argument("--window", type=int, default=None)
+    p.add_argument("--common-fraction", type=float, default=None)
+    p.add_argument("--max-candidates", type=int, default=None); p.add_argument("--max-posting", type=int, default=None)
+    p.add_argument("--no-corpus-filter", dest="corpus_filter", action="store_false", default=None)
     p.add_argument("--force", action="store_true", help="Replace existing report files")
     _add_perf_options(p)
 
@@ -130,7 +137,8 @@ def main(argv=None):
             return 0
         if c == "validate":
             print(f"Valid export: {len(subs)} submissions"); return 0
-        opts = Options(**{k: getattr(args, k) for k in Options.__dataclass_fields__})
+        overrides = {k: getattr(args, k) for k in Options.__dataclass_fields__ if getattr(args, k) is not None}
+        opts = options_for_preset(args.preset, **overrides)
         rep = compare(subs, opts, load_manifest(args.baseline) if args.baseline else [],
                       workers=args.workers, cache_path=_cache_arg(args))
         write_reports(rep, args.output, args.force)
