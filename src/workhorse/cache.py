@@ -14,9 +14,11 @@ _SCHEMA = (
 _INDEX = "CREATE INDEX IF NOT EXISTS idx_analysis_cache_used ON analysis_cache(last_used)"
 
 
-def make_cache_key(sha: str, lang: str, k: int, window: int, need_rel: bool, need_leg: bool) -> str:
+def make_cache_key(sha: str, lang: str, k: int, window: int, need_rel: bool, need_leg: bool,
+                   ignore_imports: bool = False) -> str:
     """Build a versioned key isolated by Python minor release for symtable safety."""
-    return f"v1:py{sys.version_info[0]}.{sys.version_info[1]}:{sha}:{lang}:{k}:{window}:{int(need_rel)}:{int(need_leg)}"
+    return (f"v2:py{sys.version_info[0]}.{sys.version_info[1]}:{sha}:{lang}:{k}:{window}:"
+            f"{int(need_rel)}:{int(need_leg)}:{int(ignore_imports)}")
 
 
 def _encode(entry: tuple) -> bytes:
