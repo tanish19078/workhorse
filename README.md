@@ -35,6 +35,25 @@ Without installing:
 PYTHONPATH=src python -m workhorse review examples/demo/manifest.json --output reports/demo
 ```
 
+## Quick scan and interactive web app
+
+Install once with `uv tool install .` or `pipx install .` (pure Python 3.11+, zero runtime dependencies):
+
+```bash
+# Scan a task/author/source.ext folder (or manifest) in one step
+workhorse scan data/export --output reports/export
+
+# Launch the interactive web app with live threshold re-projection,
+# side-by-side excerpts, review triage, and ZIP evidence packet export
+workhorse serve data/export --workspace reviews/export.json --open
+```
+
+For reports with more than 150 pairs, `report.html` automatically switches to
+a compact paginated viewer with client-side search, sorting, and category filters.
+
+When `WORKHORSE_TOKEN` (or `--token`) is set, `/api/*` endpoints (except `/api/health`)
+require `Authorization: Bearer <token>` or `?token=<token>`.
+
 ## Review a bulk export
 
 Arrange locally obtained source files under `task/author/source.ext`:
