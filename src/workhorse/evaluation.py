@@ -2,12 +2,13 @@
 
 from dataclasses import dataclass, replace
 import json
-import hashlib
 from pathlib import Path
 
 from .compare import Options, compare
 from .imports import Submission
-from .io_utils import read_bounded
+from .io_utils import read_bounded, sha256_bytes, sha256_text
+
+_MAX_BYTES = 10 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -16,120 +17,88 @@ class BenchmarkSnapshot:
     raw: bytes
 
     def __post_init__(self):
-        if not isinstance(self.raw, bytes) or len(self.raw) > 10 * 1024 * 1024:
+        if not isinstance(self.raw, bytes) or len(self.raw) > _MAX_BYTES:
             raise ValueError("Benchmark snapshot must contain at most 10 MiB of bytes")
 
     @classmethod
     def read(cls, path):
-        return cls(read_bounded(Path(path), 10 * 1024 * 1024, "Benchmark exceeds 10 MiB"))
+        return cls(read_bounded(Path(path), _MAX_BYTES, "Benchmark exceeds 10 MiB"))
 
     @property
     def sha256(self):
-        return hashlib.sha256(self.raw).hexdigest()
+        return sha256_bytes(self.raw)
 
 
 def load_cases(source) -> list[dict]:
-    snapshot = source if isinstance(source, BenchmarkSnapshot) else BenchmarkSnapshot.read(source)
-    document = json.loads(snapshot.raw)
-    if not isinstance(document, dict) or document.get("schema_version") != 1 or not isinstance(document.get("cases"), list):
-        raise ValueError("Expected a version 1 labeled benchmark")
-    cases = document["cases"]
-    if not cases:
-        raise ValueError("Benchmark has no cases")
-    seen = set()
-    task_splits = {}
-    family_splits = {}
-    source_splits = {}
-    for case in cases:
-        if not isinstance(case, dict) or any(not isinstance(case.get(k), str) or not case[k].strip()
-            for k in ("id", "task", "language", "left", "right", "label", "split", "provenance")):
+    snap = source if isinstance(source, BenchmarkSnapshot) else BenchmarkSnapshot.read(source)
+    doc = json.loads(snap.raw)
+    cases = doc.get("cases") if isinstance(doc, dict) and doc.get("schema_version") == 1 else None
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("Expected a nonempty version 1 labeled benchmark")
+    seen, tsplit, fsplit, ssplit = set(), {}, {}, {}
+    req = ("id", "task", "language", "left", "right", "label", "split", "provenance")
+    for c in cases:
+        if not isinstance(c, dict) or any(not isinstance(c.get(k), str) or not c[k].strip() for k in req):
             raise ValueError("Benchmark cases require identifiers, code, labels, split and provenance")
-        if case["id"] in seen or case["split"] not in ("development", "holdout"):
+        if c["id"] in seen or c["split"] not in ("development", "holdout"):
             raise ValueError("Duplicate case ID or invalid split")
-        if case["label"] not in ("shared_origin", "independent", "allowed", "ambiguous", "insufficient"):
+        if c["label"] not in ("shared_origin", "independent", "allowed", "ambiguous", "insufficient"):
             raise ValueError("Unknown benchmark label")
-        if case["language"] not in ("python", "java", "c", "cpp"):
+        if c["language"] not in ("python", "java", "c", "cpp"):
             raise ValueError("Unsupported benchmark language")
-        if "baseline" in case and not isinstance(case["baseline"], str):
+        if "baseline" in c and not isinstance(c["baseline"], str):
             raise ValueError("Benchmark baseline must be source text")
-        seen.add(case["id"])
-        existing = task_splits.setdefault(case["task"], case["split"])
-        if existing != case["split"]:
+        seen.add(c["id"])
+        if tsplit.setdefault(c["task"], c["split"]) != c["split"]:
             raise ValueError("Task appears in both development and holdout splits")
-        family = case.get("source_family")
-        if family is not None:
-            if not isinstance(family, str) or not family.strip():
+        if (fam := c.get("source_family")) is not None:
+            if not isinstance(fam, str) or not fam.strip():
                 raise ValueError("Source family must be a nonempty string")
-            if family_splits.setdefault(family.strip(), case["split"]) != case["split"]:
+            if fsplit.setdefault(fam.strip(), c["split"]) != c["split"]:
                 raise ValueError("Source family crosses development and holdout splits")
         for side in ("left", "right"):
-            source_hash = hashlib.sha256(case[side].replace("\r\n", "\n").strip().encode()).hexdigest()
-            key = (case["language"], source_hash)
-            if source_splits.setdefault(key, case["split"]) != case["split"]:
+            if ssplit.setdefault((c["language"], sha256_text(c[side].replace("\r\n", "\n").strip())), c["split"]) != c["split"]:
                 raise ValueError("Identical source crosses development and holdout splits")
     return cases
 
 
-def evaluate(path: Path, options: Options = Options(), *,
-             splits=("development", "holdout"), normalizations=("legacy", "relationships")) -> dict:
+def _rate(n: int, d: int):
+    return n / d if d else None
+
+
+def evaluate(path: Path, options: Options = Options(), *, splits=("development", "holdout"), normalizations=("legacy", "relationships")) -> dict:
     options.validate()
     if not splits or any(s not in ("development", "holdout") for s in splits) or len(set(splits)) != len(splits):
         raise ValueError("Select distinct development/holdout splits")
     if not normalizations or any(n not in ("legacy", "relationships") for n in normalizations) or len(set(normalizations)) != len(normalizations):
         raise ValueError("Select distinct supported evaluation normalizations")
-    snapshot = path if isinstance(path, BenchmarkSnapshot) else BenchmarkSnapshot.read(path)
-    cases = load_cases(snapshot)
-    results = []
-    for normalization in normalizations:
+    snap = path if isinstance(path, BenchmarkSnapshot) else BenchmarkSnapshot.read(path)
+    cases, results = load_cases(snap), []
+    for norm in normalizations:
         for split in splits:
-            counts = {"true_positive": 0, "false_positive": 0, "true_negative": 0,
-                      "false_negative": 0, "insufficient_cases": 0, "insufficient_flagged": 0}
-            counts.update(ambiguous_cases=0, ambiguous_flagged=0)
-            retrieval_counts = {"true_positive": 0, "false_positive": 0, "true_negative": 0,
-                                "false_negative": 0, "ambiguous_retrieved": 0, "insufficient_retrieved": 0}
+            cts = {k: 0 for k in ("true_positive", "false_positive", "true_negative", "false_negative", "insufficient_cases", "insufficient_flagged", "ambiguous_cases", "ambiguous_flagged")}
+            rcts = {k: 0 for k in ("true_positive", "false_positive", "true_negative", "false_negative", "ambiguous_retrieved", "insufficient_retrieved")}
             details = []
-            for case in cases:
-                if case["split"] != split:
+            for c in cases:
+                if c["split"] != split:
                     continue
-                submissions = [Submission(side, side, case["task"], case["language"], side, case[side])
-                               for side in ("left", "right")]
-                baseline = [Submission("base", "base", case["task"], case["language"], "base", case["baseline"])] if case.get("baseline") else []
-                report = compare(submissions, replace(options, normalization=normalization), baseline)
-                flagged = bool(report["findings"])
-                retrieved = flagged or bool(report.get("additional_candidates"))
-                label = case["label"]
-                if label == "insufficient":
-                    counts["insufficient_cases"] += 1
-                    counts["insufficient_flagged"] += flagged
-                    retrieval_counts["insufficient_retrieved"] += retrieved
-                elif label == "ambiguous":
-                    counts["ambiguous_cases"] += 1
-                    counts["ambiguous_flagged"] += flagged
-                    retrieval_counts["ambiguous_retrieved"] += retrieved
+                subs = [Submission(s, s, c["task"], c["language"], s, c[s]) for s in ("left", "right")]
+                base = [Submission("base", "base", c["task"], c["language"], "base", c["baseline"])] if c.get("baseline") else []
+                rep = compare(subs, replace(options, normalization=norm), base)
+                fl, ret, lbl = bool(rep["findings"]), bool(rep["findings"] or rep.get("additional_candidates")), c["label"]
+                if lbl in ("insufficient", "ambiguous"):
+                    cts[f"{lbl}_cases"] += 1; cts[f"{lbl}_flagged"] += fl; rcts[f"{lbl}_retrieved"] += ret
                 else:
-                    key = ("true_positive" if flagged else "false_negative") if label == "shared_origin" else ("false_positive" if flagged else "true_negative")
-                    counts[key] += 1
-                    retrieval_key = ("true_positive" if retrieved else "false_negative") if label == "shared_origin" else ("false_positive" if retrieved else "true_negative")
-                    retrieval_counts[retrieval_key] += 1
-                details.append({"id": case["id"], "label": label, "flagged": flagged,
-                                "retrieved": retrieved,
-                                "retrieval_category": "review_flag" if flagged else "broad_candidate" if retrieved else "none",
-                                "provenance": case["provenance"],
-                                "containment": report["findings"][0]["containment"] if flagged else None})
-            tp, fp, tn, fn = [counts[k] for k in ("true_positive", "false_positive", "true_negative", "false_negative")]
-            rtp, rfp, rtn, rfn = [retrieval_counts[k] for k in ("true_positive", "false_positive", "true_negative", "false_negative")]
-            results.append({"normalization": normalization, "split": split, "counts": counts,
-                            "retrieval_counts": retrieval_counts,
-                            "retrieval_precision": rtp / (rtp + rfp) if rtp + rfp else None,
-                            "retrieval_recall": rtp / (rtp + rfn) if rtp + rfn else None,
-                            "retrieval_false_positive_rate": rfp / (rfp + rtn) if rfp + rtn else None,
-                            "precision": tp / (tp + fp) if tp + fp else None,
-                            "recall": tp / (tp + fn) if tp + fn else None,
-                            "false_positive_rate": fp / (fp + tn) if fp + tn else None,
-                            "cases": details})
-    return {"schema_version": 1, "benchmark_sha256": snapshot.sha256,
-            "options": options.__dict__, "results": results,
-            "interpretation": "Labels describe known construction provenance, not disciplinary findings. "
-                              "Synthetic results do not estimate real-world accuracy. Null metrics have no denominator. "
-                              "The published fixtures have been inspected and are regression diagnostics, not a fresh blind holdout. "
-                              "Do not tune on the holdout split; use separate real problem datasets before calibration."}
+                    pos = lbl == "shared_origin"
+                    cts[("true_positive" if fl else "false_negative") if pos else ("false_positive" if fl else "true_negative")] += 1
+                    rcts[("true_positive" if ret else "false_negative") if pos else ("false_positive" if ret else "true_negative")] += 1
+                details.append({"id": c["id"], "label": lbl, "flagged": fl, "retrieved": ret,
+                                "retrieval_category": "review_flag" if fl else "broad_candidate" if ret else "none",
+                                "provenance": c["provenance"], "containment": rep["findings"][0]["containment"] if fl else None})
+            tp, fp, tn, fn = (cts[k] for k in ("true_positive", "false_positive", "true_negative", "false_negative"))
+            rtp, rfp, rtn, rfn = (rcts[k] for k in ("true_positive", "false_positive", "true_negative", "false_negative"))
+            results.append({"normalization": norm, "split": split, "counts": cts, "retrieval_counts": rcts,
+                            "retrieval_precision": _rate(rtp, rtp + rfp), "retrieval_recall": _rate(rtp, rtp + rfn), "retrieval_false_positive_rate": _rate(rfp, rfp + rtn),
+                            "precision": _rate(tp, tp + fp), "recall": _rate(tp, tp + fn), "false_positive_rate": _rate(fp, fp + tn), "cases": details})
+    return {"schema_version": 1, "benchmark_sha256": snap.sha256, "options": dict(options.__dict__), "results": results,
+            "interpretation": "Labels describe known construction provenance, not disciplinary findings. Synthetic results do not estimate real-world accuracy. Null metrics have no denominator. The published fixtures have been inspected and are regression diagnostics, not a fresh blind holdout. Do not tune on the holdout split; use separate real problem datasets before calibration."}
