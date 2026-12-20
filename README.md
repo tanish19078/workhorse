@@ -59,6 +59,18 @@ workhorse serve --workspace reviews/export.sqlite --open
 For reports with more than 150 pairs, `report.html` automatically switches to
 a compact paginated viewer with client-side search, sorting, and category filters.
 
+### Reducing false positives
+
+Use `--preset strict` or `--preset high-precision` on `workhorse review` / `workhorse scan`
+(or the **Preset** selector in `workhorse serve`) to filter boilerplate, tiny template
+remainders, asymmetric wrapper matches, and scattered micro-matches. Individual flags
+override preset defaults:
+
+- `--ignore-imports` strips Python `import`/`from` statements, C/C++ `#include`/`#pragma`/`using namespace`, and Java `package`/`import`.
+- `--min-retained N`, `--min-match-tokens N`, `--min-jaccard F`, `--min-rarity F`, and `--common-fraction F` gate noisy short, asymmetric, or boilerplate-heavy matches.
+- In `relationships` mode, C/C++/Java preserve known standard-library types and API calls (context-sensitively for ambiguous names like `min`/`max`/`sort`/`queue`) while still normalizing user variable renames.
+- Reports also expose `distinctive_score`, `total_matched_tokens`, `min_retained_fingerprints`, and explicit cautions for asymmetric or boilerplate-heavy matches. These controls reduce mechanical false positives in synthetic stress tests and do not establish a measured real-world false-positive rate.
+
 When `WORKHORSE_TOKEN` (or `--token`) is set, `/api/*` endpoints (except `/api/health`)
 require `Authorization: Bearer <token>` or `?token=<token>`.
 

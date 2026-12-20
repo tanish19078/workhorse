@@ -36,3 +36,10 @@ They do not include every matching token or the complete original source.
   but variable binding and C-family preprocessing are not interpreted.
 - Capacity exclusions lower recall; inspect the diagnostics.
 - No flags does not establish originality.
+
+## False-positive reduction controls
+
+- Use `--preset strict` or `--preset high-precision` (or override individually with `--ignore-imports`, `--min-retained`, `--min-match-tokens`, `--min-jaccard`, `--min-rarity`, and `--common-fraction`) when triaging noisy cohorts.
+- Always compare against `--normalization relationships` with `--preset balanced` (the default) when auditing missed-copy risk: stricter guards trade recall on short or heavily edited copies for fewer boilerplate flags.
+- Sort by `distinctive` in `workhorse serve` to review high-containment, high-rarity, substantial matches first.
+- Synthetic stress checks do not establish a real-world population false-positive rate; calibrate only on a separately labeled development set.
