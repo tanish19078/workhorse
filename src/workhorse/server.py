@@ -11,13 +11,13 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .compare import CorpusIndex, Options
-from .imports import load_directory, load_manifest
+from .compare import CorpusIndex, Options, resolve_workers
+from .imports import MAX_UPLOAD_BYTES, load_directory, load_manifest, load_zip_bytes
 from .io_utils import document_digest, save_json, sha256_bytes, sha256_text
 from .packets import build_packet_bytes
-from .reviews import STATES, load_reviews, pair_key
+from .reviews import STATES, is_sqlite_workspace, load_reviews, pair_key, upsert_review_sqlite
 
-_MAX_BODY_BYTES = 1_048_576
+_MAX_JSON_BYTES = 1_048_576
 
 
 def _one(params: dict, key: str, default=None):
@@ -53,27 +53,59 @@ def _parse_options(params: dict) -> Options:
 class WorkhorseSession:
     """Thread-safe in-memory corpus projection engine and review workspace store."""
 
-    def __init__(self, target: Path, *, baseline: Path | None = None, workspace: Path | None = None):
-        self.target = Path(target).resolve(strict=True)
-        self.submissions = load_directory(self.target) if self.target.is_dir() else load_manifest(self.target)
-        self.baselines = load_manifest(baseline) if baseline else []
-        self.index = CorpusIndex(self.submissions, self.baselines)
-        self._meta = {s.id: {**s.metadata(), "sha256": sha256_text(s.source)} for s in self.submissions}
+    def __init__(self, target: Path | None = None, *, baseline: Path | None = None,
+                 workspace: Path | None = None, workers: int | str = 1, cache_path: Path | None = None):
+        self.workers = resolve_workers(workers)
+        self.cache_path = Path(cache_path) if cache_path is not None else None
         self._lock = threading.Lock()
         self.workspace_path = Path(workspace).resolve() if workspace else None
-        self.reviews = load_reviews(self.workspace_path) if (self.workspace_path and self.workspace_path.exists()) else {"schema_version": 1, "pairs": {}}
-        self._default_report = self.index.project(Options(), include_evidence=False)
+        self._use_sqlite = bool(self.workspace_path and is_sqlite_workspace(self.workspace_path))
+        self.reviews = (load_reviews(self.workspace_path) if (self.workspace_path and self.workspace_path.exists())
+                        else {"schema_version": 1, "pairs": {}})
+        self.target = Path(target).resolve(strict=True) if target is not None else None
+        subs = (load_directory(self.target) if self.target.is_dir() else load_manifest(self.target)) if self.target else []
+        bases = load_manifest(baseline) if baseline else []
+        self._set_corpus(subs, bases)
+
+    def _set_corpus(self, submissions: list, baselines: list) -> None:
+        index = CorpusIndex(submissions, baselines, workers=self.workers, cache_path=self.cache_path)
+        meta = {s.id: {**s.metadata(), "sha256": sha256_text(s.source)} for s in submissions}
+        default_report = index.project(Options(), include_evidence=False)
+        self.submissions, self.baselines, self.index = submissions, baselines, index
+        self._meta, self._default_report, self._pair_keys = meta, default_report, {}
+
+    def _pkey(self, left_id: str, right_id: str) -> str:
+        cache_k = (left_id, right_id) if left_id <= right_id else (right_id, left_id)
+        key = self._pair_keys.get(cache_k)
+        if key is None:
+            key = pair_key(self._meta[left_id], self._meta[right_id])
+            self._pair_keys[cache_k] = key
+        return key
+
+    def load_upload_zip(self, data: bytes) -> dict:
+        subs = load_zip_bytes(data)
+        with self._lock:
+            self._set_corpus(subs, self.baselines)
+        return self.meta()
+
+    def load_baseline_zip(self, data: bytes) -> dict:
+        bases = load_zip_bytes(data)
+        with self._lock:
+            self._set_corpus(self.submissions, bases)
+        return self.meta()
 
     def meta(self) -> dict:
         with self._lock:
+            subs, bases, default_rep = self.submissions, self.baselines, self._default_report
             reviewed = sum(1 for x in self.reviews["pairs"].values() if x["status"] != "unreviewed")
         return {
-            "version": __version__, "submissions": len(self.submissions), "baselines": len(self.baselines),
-            "groups": self._default_report["groups"], "tasks": sorted({s.task for s in self.submissions}),
-            "languages": sorted({s.language for s in self.submissions}),
-            "declined_sources": [{"id": s["id"], "note": s["analysis_note"]} for s in self._default_report["submissions"] if s["analysis_status"] == "declined"],
+            "version": __version__, "submissions": len(subs), "baselines": len(bases),
+            "groups": default_rep["groups"], "tasks": sorted({s.task for s in subs}),
+            "languages": sorted({s.language for s in subs}),
+            "declined_sources": [{"id": s["id"], "note": s["analysis_note"]} for s in default_rep["submissions"] if s["analysis_status"] == "declined"],
             "default_options": dict(Options().__dict__), "workspace_configured": self.workspace_path is not None,
-            "reviewed_pairs": reviewed, "states": list(STATES), "interpretation": self._default_report["interpretation"],
+            "workspace_backend": "sqlite" if self._use_sqlite else ("json" if self.workspace_path else "memory"),
+            "reviewed_pairs": reviewed, "states": list(STATES), "interpretation": default_rep["interpretation"],
         }
 
     def project(self, params: dict) -> dict:
@@ -82,21 +114,26 @@ class WorkhorseSession:
         cat_f, status_f, sort_by = str(_one(params, "category", "all")).strip(), str(_one(params, "status", "all")).strip(), str(_one(params, "sort", "containment")).strip()
         offset, limit = max(0, int(_one(params, "offset", 0))), min(200, max(1, int(_one(params, "limit", 50))))
         t0 = time.perf_counter()
-        rep = self.index.project(opts, include_evidence=False)
         with self._lock:
-            rmap = dict(self.reviews["pairs"])
+            index, meta_map, pkeys, rmap = self.index, self._meta, self._pair_keys, dict(self.reviews["pairs"])
+        rep = index.project(opts, include_evidence=False)
         rows = []
         for f in rep["findings"] + rep["additional_candidates"]:
             cat = f.get("category", "review_flag")
             if (cat_f not in ("all", "") and cat != cat_f) or (task_f and f["task"] != task_f) or (lang_f and f["language"] != lang_f):
                 continue
-            lm, rm = self._meta[f["left"]], self._meta[f["right"]]
-            key = pair_key(lm, rm)
+            lid, rid = f["left"], f["right"]
+            lm, rm = meta_map[lid], meta_map[rid]
+            ck = (lid, rid) if lid <= rid else (rid, lid)
+            key = pkeys.get(ck)
+            if key is None:
+                key = pair_key(lm, rm)
+                pkeys[ck] = key
             rev = rmap.get(key)
             st = rev["status"] if rev else "unreviewed"
-            if (status_f not in ("all", "") and st != status_f) or (q and q not in f"{lm['author']} {rm['author']} {f['left']} {f['right']} {f['task']}".lower()):
+            if (status_f not in ("all", "") and st != status_f) or (q and q not in f"{lm['author']} {rm['author']} {lid} {rid} {f['task']}".lower()):
                 continue
-            rows.append({"key": key, "left": f["left"], "right": f["right"], "left_author": lm["author"], "right_author": rm["author"],
+            rows.append({"key": key, "left": lid, "right": rid, "left_author": lm["author"], "right_author": rm["author"],
                          "task": f["task"], "language": f["language"], "category": cat, "evidence_normalization": f["evidence_normalization"],
                          "containment": f["containment"], "jaccard": f["jaccard"], "shared_fingerprints": f["shared_fingerprints"],
                          "signals": f["signals"], "status": st, "note": rev["note"] if rev else ""})
@@ -108,10 +145,12 @@ class WorkhorseSession:
                 "offset": offset, "limit": limit, "projection_ms": round((time.perf_counter() - t0) * 1000, 3), "pairs": rows[offset:offset + limit]}
 
     def pair_detail(self, left_id: str, right_id: str, params: dict) -> dict:
-        f = self.index.pair_evidence(left_id, right_id, _parse_options(params))
-        lm, rm = self._meta[f["left"]], self._meta[f["right"]]
-        key = pair_key(lm, rm)
         with self._lock:
+            index, meta_map = self.index, self._meta
+        f = index.pair_evidence(left_id, right_id, _parse_options(params))
+        lm, rm = meta_map[f["left"]], meta_map[f["right"]]
+        with self._lock:
+            key = self._pkey(f["left"], f["right"])
             rev = self.reviews["pairs"].get(key)
         return {"key": key, "left_meta": lm, "right_meta": rm, "finding": f,
                 "review": rev or {"left": f["left"], "right": f["right"], "category": f["category"],
@@ -125,19 +164,23 @@ class WorkhorseSession:
         lid, rid = str(payload.get("left", "")).strip(), str(payload.get("right", "")).strip()
         status, note, reviewer = str(payload.get("status", "")).strip(), str(payload.get("note", "")), str(payload.get("reviewer", "")).strip()
         contrary, cat, evn = str(payload.get("contrary_evidence", "")), str(payload.get("category", "review_flag")).strip(), str(payload.get("evidence_normalization", "relationships")).strip()
-        if lid not in self._meta or rid not in self._meta or lid == rid:
-            raise ValueError("Unknown submission pair")
         if status not in STATES or not reviewer or (status != "unreviewed" and not note.strip()):
             raise ValueError("Valid status and reviewer required; explained/investigate require a note")
         if cat not in ("review_flag", "broad_candidate") or evn not in ("relationships", "legacy", "raw"):
             raise ValueError("Invalid comparison category or normalization")
-        lm, rm = self._meta[lid], self._meta[rid]
-        key = pair_key(lm, rm)
         entry = {"status": status, "note": note.strip(), "reviewer": reviewer, "contrary_evidence": contrary.strip(), "recorded_at": datetime.now(timezone.utc).isoformat()}
         with self._lock:
-            item = self.reviews["pairs"].setdefault(key, {"left": lid, "right": rid, "category": cat, "evidence_normalization": evn,
-                                                           "source_hashes": {lid: lm["sha256"], rid: rm["sha256"]},
-                                                           "status": "unreviewed", "note": "", "contrary_evidence": "", "history": []})
+            if lid not in self._meta or rid not in self._meta or lid == rid:
+                raise ValueError("Unknown submission pair")
+            lm, rm = self._meta[lid], self._meta[rid]
+            key = self._pkey(lid, rid)
+            pmeta = {"left": lid, "right": rid, "category": cat, "evidence_normalization": evn,
+                     "source_hashes": {lid: lm["sha256"], rid: rm["sha256"]}}
+            if self._use_sqlite and self.workspace_path is not None:
+                updated = upsert_review_sqlite(self.workspace_path, key, pmeta, entry)
+                self.reviews["pairs"][key] = updated
+                return {"key": key, "review": json.loads(json.dumps(updated))}
+            item = self.reviews["pairs"].setdefault(key, {**pmeta, "status": "unreviewed", "note": "", "contrary_evidence": "", "history": []})
             item.update({k: entry[k] for k in ("status", "note", "contrary_evidence")})
             item["history"].append(entry)
             if self.workspace_path is not None:
@@ -147,10 +190,12 @@ class WorkhorseSession:
     def build_packet(self, payload: dict) -> bytes:
         if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list) or not all(isinstance(k, str) for k in payload["keys"]):
             raise ValueError("keys must be a list of pair keys")
-        rep = self.index.project(_parse_options(payload.get("options") if isinstance(payload.get("options"), dict) else {}), include_evidence=True)
         with self._lock:
-            rcopy = json.loads(json.dumps(self.reviews))
-        data, _ = build_packet_bytes(rep, rcopy, payload["keys"], document_digest(rep), sha256_bytes(json.dumps(rcopy, sort_keys=True).encode("utf-8")))
+            index = self.index
+            rcopy = load_reviews(self.workspace_path) if (self._use_sqlite and self.workspace_path and self.workspace_path.exists()) else json.loads(json.dumps(self.reviews))
+        rep = index.project(_parse_options(payload.get("options") if isinstance(payload.get("options"), dict) else {}), include_evidence=True)
+        ws_digest = document_digest(rcopy) if self._use_sqlite else sha256_bytes(json.dumps(rcopy, sort_keys=True).encode("utf-8"))
+        data, _ = build_packet_bytes(rep, rcopy, payload["keys"], document_digest(rep), ws_digest)
         return data
 
 
@@ -174,7 +219,10 @@ pre{font:12px/1.4 ui-monospace,monospace;background:#eef1f7;padding:9px;border-r
 .muted{color:var(--muted);font-size:12px}label{font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:2px}textarea{width:100%;min-height:54px}.err{color:var(--flag);font-size:12.5px}
 </style></head><body>
 <header><div><h1>Workhorse</h1><div class="muted">Interactive local similarity review · judgments stay separate from scores</div></div>
-<div class="row"><span id="perf" class="muted"></span><button id="dlPacket" class="primary" disabled>Export selected packet (.zip)</button></div></header>
+<div class="row"><span id="perf" class="muted"></span>
+<input id="zipIn" type="file" accept=".zip" hidden><input id="baseIn" type="file" accept=".zip" hidden>
+<button id="upZip">Upload export (.zip)</button><button id="upBase">Upload baselines (.zip)</button>
+<button id="dlPacket" class="primary" disabled>Export selected packet (.zip)</button></div></header>
 <main><div id="notice" class="notice"></div>
 <div id="authBar" class="panel row" hidden><label style="flex:1">Access token<input id="tokenInput" type="password" placeholder="Bearer token"></label><button id="tokenSave" class="primary">Connect</button></div>
 <div class="stats" id="stats"></div>
@@ -197,15 +245,16 @@ pre{font:12px/1.4 ui-monospace,monospace;background:#eef1f7;padding:9px;border-r
 <div class="panel" id="detail"><p class="muted">Select a pair to inspect matched excerpts and record a review decision.</p></div></div></main>
 <script>(()=>{const $=id=>document.getElementById(id),el=(t,x,c)=>{const n=document.createElement(t);if(x!=null)n.textContent=x;if(c)n.className=c;return n;};
 let tok=sessionStorage.getItem("wh_token")||"";if(location.hash.startsWith("#token=")){tok=decodeURIComponent(location.hash.slice(7));sessionStorage.setItem("wh_token",tok);history.replaceState(null,"",location.pathname+location.search);}
-let off=0,lim=50,sel=null,chk=new Set(),rev=localStorage.getItem("wh_reviewer")||"";
-const api=async(p,o={})=>{const r=await fetch(p,{...o,headers:{"Content-Type":"application/json",...(tok?{Authorization:"Bearer "+tok}:{}),...(o.headers||{})}});if(r.status===401){$("authBar").hidden=false;throw new Error("Authentication required");}if(!r.ok){let m=r.statusText;try{m=(await r.json()).error||m;}catch{}throw new Error(m);}return r;};
+let off=0,lim=50,sel=null,chk=new Set(),subCount=0,rev=localStorage.getItem("wh_reviewer")||"";
+const api=async(p,o={})=>{const r=await fetch(p,{...o,headers:{...(o.body instanceof Blob?{"Content-Type":"application/zip"}:{"Content-Type":"application/json"}),...(tok?{Authorization:"Bearer "+tok}:{}),...(o.headers||{})}});if(r.status===401){$("authBar").hidden=false;throw new Error("Authentication required");}if(!r.ok){let m=r.statusText;try{m=(await r.json()).error||m;}catch{}throw new Error(m);}return r;};
 const cp=()=>({threshold:$("threshold").value,min_shared:$("minShared").value,normalization:$("norm").value,broad_retrieval:$("broad").checked?"1":"0",corpus_filter:$("corpusFilter").checked?"1":"0"});
 const qs=o=>new URLSearchParams(o).toString(),upBtn=()=>{$("dlPacket").disabled=!chk.size;$("dlPacket").textContent=chk.size?`Export ${chk.size} selected packet(s) (.zip)`:"Export selected packet (.zip)";};
-async function loadMeta(){const m=await(await api("/api/meta")).json();$("notice").textContent=m.interpretation;$("task").replaceChildren(new Option("All tasks",""));m.tasks.forEach(t=>$("task").append(new Option(t,t)));$("lang").replaceChildren(new Option("All languages",""));m.languages.forEach(l=>$("lang").append(new Option(l,l)));}
+function applyMeta(m){subCount=m.submissions;$("notice").textContent=m.interpretation;$("task").replaceChildren(new Option("All tasks",""));m.tasks.forEach(t=>$("task").append(new Option(t,t)));$("lang").replaceChildren(new Option("All languages",""));m.languages.forEach(l=>$("lang").append(new Option(l,l)));}
+async function loadMeta(){applyMeta(await(await api("/api/meta")).json());}
 async function refresh(){try{$("err").textContent="";const d=await(await api("/api/project?"+qs({...cp(),q:$("q").value,task:$("task").value,language:$("lang").value,category:$("cat").value,status:$("status").value,sort:$("sort").value,offset:String(off),limit:String(lim)}))).json();
 $("perf").textContent=`Projected in ${d.projection_ms} ms`;const s=d.summary;$("stats").replaceChildren();for(const[v,l]of[[s.submissions,"submissions"],[s.groups,"groups"],[s.flagged_pairs,"flags"],[s.additional_candidates,"broad leads"],[s.candidate_pairs+s.broad_candidate_pairs,"candidate visits"],[d.total_matched,"shown"]]){const c=el("div",null,"stat");c.append(el("strong",String(v)),el("span",l,"muted"));$("stats").append(c);}
 const pg=Math.floor(d.offset/d.limit)+1,ps=Math.max(1,Math.ceil(d.total_matched/d.limit));$("pageInfo").textContent=`${d.total_matched} pairs · Page ${pg}/${ps}`;$("prev").disabled=d.offset===0;$("next").disabled=d.offset+d.limit>=d.total_matched;
-const tb=$("tbody");tb.replaceChildren();if(!d.pairs.length){const tr=el("tr"),td=el("td","No pairs match.");td.colSpan=6;tr.append(td);tb.append(tr);return;}
+const tb=$("tbody");tb.replaceChildren();if(!d.pairs.length){const tr=el("tr"),td=el("td",subCount===0?"No export loaded yet — click Upload export (.zip) above.":"No pairs match.");td.colSpan=6;tr.append(td);tb.append(tr);return;}
 for(const r of d.pairs){const tr=el("tr",null,"pair"+(sel&&sel.left===r.left&&sel.right===r.right?" sel":"")),t0=el("td"),cb=el("input");cb.type="checkbox";cb.checked=chk.has(r.key);cb.onclick=e=>{e.stopPropagation();cb.checked?chk.add(r.key):chk.delete(r.key);upBtn();};t0.append(cb);
 const t1=el("td");t1.append(el("div",r.left+" \u2194 "+r.right),el("div",r.left_author+" \u2194 "+r.right_author,"muted"));
 const t4=el("td");t4.append(el("span",r.category==="broad_candidate"?"broad":"flag","badge "+(r.category==="broad_candidate"?"b-broad":"b-flag")));
@@ -220,6 +269,8 @@ const ri=el("input");ri.placeholder="Reviewer ID";ri.value=rev;const ni=el("text
 sb.onclick=async()=>{try{rev=ri.value.trim();localStorage.setItem("wh_reviewer",rev);await api("/api/review",{method:"POST",body:JSON.stringify({left:f.left,right:f.right,status:st.value,reviewer:rev,note:ni.value,contrary_evidence:ci.value,category:f.category,evidence_normalization:f.evidence_normalization})});ms.textContent="Saved.";refresh();openPair(f.left,f.right);}catch(e){ms.textContent=e.message;}};
 const r1=el("div",null,"row"),r2=el("div",null,"row");r1.append(el("label","Status"),st,el("label","Reviewer"),ri);r2.style.marginTop="6px";r2.append(sb,ms);fm.append(r1,el("label","Note"),ni,el("label","Contrary evidence"),ci,r2);
 if(rv.history&&rv.history.length){const hd=el("details");hd.append(el("summary",`History (${rv.history.length})`));rv.history.forEach(h=>hd.append(el("p",`${h.recorded_at} · ${h.reviewer} · ${h.status}: ${h.note}`,"muted")));fm.append(hd);}p.append(fm);}catch(e){$("err").textContent=e.message;}}
+async function uploadFile(path,input){const file=input.files[0];if(!file)return;input.value="";try{$("err").textContent="";$("perf").textContent="Uploading...";const m=await(await api(path,{method:"POST",body:file})).json();chk.clear();sel=null;off=0;upBtn();applyMeta(m);$("detail").replaceChildren(el("p","Select a pair to inspect matched excerpts and record a review decision.","muted"));await refresh();}catch(e){$("perf").textContent="";$("err").textContent=e.message;}}
+$("upZip").onclick=()=>$("zipIn").click();$("upBase").onclick=()=>$("baseIn").click();$("zipIn").onchange=()=>uploadFile("/api/upload",$("zipIn"));$("baseIn").onchange=()=>uploadFile("/api/baseline",$("baseIn"));
 $("dlPacket").onclick=async()=>{try{const r=await api("/api/packet",{method:"POST",body:JSON.stringify({keys:[...chk],options:cp()})}),u=URL.createObjectURL(await r.blob()),a=el("a");a.href=u;a.download="workhorse-packet.zip";a.click();URL.revokeObjectURL(u);}catch(e){$("err").textContent=e.message;}};
 $("tokenSave").onclick=()=>{tok=$("tokenInput").value.trim();sessionStorage.setItem("wh_token",tok);$("authBar").hidden=true;boot();};
 let tm=null;const sch=()=>{off=0;clearTimeout(tm);tm=setTimeout(refresh,60);};$("threshold").oninput=()=>{$("thVal").textContent=Math.round($("threshold").value*100)+"%";sch();};
@@ -227,10 +278,11 @@ let tm=null;const sch=()=>{off=0;clearTimeout(tm);tm=setTimeout(refresh,60);};$(
 async function boot(){try{await loadMeta();await refresh();}catch(e){$("err").textContent=e.message;}}boot();})();</script></body></html>"""
 
 
-def create_server(target: Path, *, baseline: Path | None = None, workspace: Path | None = None,
-                  host: str = "127.0.0.1", port: int = 8765, token: str | None = None) -> tuple[ThreadingHTTPServer, WorkhorseSession]:
+def create_server(target: Path | None = None, *, baseline: Path | None = None, workspace: Path | None = None,
+                  host: str = "127.0.0.1", port: int = 8765, token: str | None = None,
+                  workers: int | str = 1, cache_path: Path | None = None) -> tuple[ThreadingHTTPServer, WorkhorseSession]:
     """Create a configured ThreadingHTTPServer and session (use port=0 in tests)."""
-    session = WorkhorseSession(target, baseline=baseline, workspace=workspace)
+    session = WorkhorseSession(target, baseline=baseline, workspace=workspace, workers=workers, cache_path=cache_path)
     expected = token if token is not None else (os.environ.get("WORKHORSE_TOKEN") or None)
 
     class Handler(BaseHTTPRequestHandler):
@@ -251,6 +303,12 @@ def create_server(target: Path, *, baseline: Path | None = None, workspace: Path
             sup = h[7:].strip() if h.startswith("Bearer ") else (query["token"][0] if "token" in query else "")
             return bool(sup) and hmac.compare_digest(sup, expected)
 
+        def _read_body(self, limit: int) -> bytes:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > limit:
+                raise OverflowError(f"Request body exceeds {limit // (1024 * 1024)} MiB")
+            return self.rfile.read(length) if length else b""
+
         def do_GET(self):
             p = urlsplit(self.path); q = parse_qs(p.query)
             if p.path == "/": return self._send(200, "text/html; charset=utf-8", _SPA_HTML.encode("utf-8"))
@@ -268,11 +326,17 @@ def create_server(target: Path, *, baseline: Path | None = None, workspace: Path
             p = urlsplit(self.path); q = parse_qs(p.query)
             if p.path.startswith("/api/") and not self._auth(q): return self._json(401, {"error": "Unauthorized"})
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if length < 0 or length > _MAX_BODY_BYTES: raise OverflowError("Request body exceeds 1 MiB")
-                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
-                if p.path == "/api/review": self._json(200, session.record_decision(body))
-                elif p.path == "/api/packet": self._send(200, "application/zip", session.build_packet(body), {"Content-Disposition": 'attachment; filename="workhorse-packet.zip"'})
+                if p.path == "/api/upload":
+                    self._json(200, session.load_upload_zip(self._read_body(MAX_UPLOAD_BYTES)))
+                elif p.path == "/api/baseline":
+                    self._json(200, session.load_baseline_zip(self._read_body(MAX_UPLOAD_BYTES)))
+                elif p.path == "/api/review":
+                    raw = self._read_body(_MAX_JSON_BYTES)
+                    self._json(200, session.record_decision(json.loads(raw.decode("utf-8")) if raw else {}))
+                elif p.path == "/api/packet":
+                    raw = self._read_body(_MAX_JSON_BYTES)
+                    data = session.build_packet(json.loads(raw.decode("utf-8")) if raw else {})
+                    self._send(200, "application/zip", data, {"Content-Disposition": 'attachment; filename="workhorse-packet.zip"'})
                 else: self._json(404, {"error": "Not found"})
             except OverflowError as exc: self._json(413, {"error": str(exc)})
             except (ValueError, KeyError, json.JSONDecodeError) as exc: self._json(400, {"error": str(exc)})

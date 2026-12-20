@@ -19,6 +19,11 @@ from .report import write_reports
 from .reviews import STATES, init_reviews, load_reviews, record_review
 
 
+def _add_perf_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--cache", type=Path, default=None, help="SQLite analysis cache path (or set WORKHORSE_CACHE)")
+    p.add_argument("--workers", default="1", help="Worker processes for cold parsing (integer or 'auto')")
+
+
 def _add_compare_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--output", type=Path, default=Path("reports"))
     p.add_argument("--baseline", type=Path, help="Manifest of known allowed templates")
@@ -31,6 +36,12 @@ def _add_compare_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-candidates", type=int, default=100_000); p.add_argument("--max-posting", type=int, default=500)
     p.add_argument("--no-corpus-filter", dest="corpus_filter", action="store_false")
     p.add_argument("--force", action="store_true", help="Replace existing report files")
+    _add_perf_options(p)
+
+
+def _cache_arg(args) -> Path | None:
+    env = os.environ.get("WORKHORSE_CACHE")
+    return args.cache if args.cache is not None else (Path(env) if env else None)
 
 
 def main(argv=None):
@@ -44,11 +55,12 @@ def main(argv=None):
     ev = cmd.add_parser("evaluate"); ev.add_argument("benchmark", type=Path); ev.add_argument("--threshold", type=float, default=0.5); ev.add_argument("--output", type=Path)
     exp = cmd.add_parser("compare-configs"); exp.add_argument("manifest", type=Path); exp.add_argument("--baseline", type=Path)
     exp.add_argument("--threshold", type=float, default=0.5); exp.add_argument("--max-candidates", type=int, default=100_000); exp.add_argument("--output", type=Path)
+    _add_perf_options(exp)
     rv = cmd.add_parser("review"); rv.add_argument("manifest", type=Path); _add_compare_options(rv)
     sc = cmd.add_parser("scan"); sc.add_argument("target", type=Path); _add_compare_options(sc)
-    sv = cmd.add_parser("serve"); sv.add_argument("target", type=Path); sv.add_argument("--baseline", type=Path)
+    sv = cmd.add_parser("serve"); sv.add_argument("target", type=Path, nargs="?", default=None); sv.add_argument("--baseline", type=Path)
     sv.add_argument("--workspace", type=Path); sv.add_argument("--host", default="127.0.0.1"); sv.add_argument("--port", type=int, default=8765)
-    sv.add_argument("--token", default=None); sv.add_argument("--open", action="store_true")
+    sv.add_argument("--token", default=None); sv.add_argument("--open", action="store_true"); _add_perf_options(sv)
     ri = cmd.add_parser("review-init"); ri.add_argument("report", type=Path); ri.add_argument("--output", type=Path, required=True)
     rl = cmd.add_parser("review-list"); rl.add_argument("workspace", type=Path); rl.add_argument("--status", choices=STATES)
     rn = cmd.add_parser("review-note"); rn.add_argument("workspace", type=Path); rn.add_argument("pair")
@@ -62,7 +74,8 @@ def main(argv=None):
         if c == "compare-configs":
             if args.output and args.output.exists():
                 raise ValueError("Output already exists")
-            res = compare_configs(args.manifest, Options(threshold=args.threshold, max_candidates=args.max_candidates), args.baseline)
+            res = compare_configs(args.manifest, Options(threshold=args.threshold, max_candidates=args.max_candidates),
+                                  args.baseline, workers=args.workers, cache_path=_cache_arg(args))
             save_json(args.output, res, exclusive=True) if args.output else print(json.dumps(res, indent=2))
             if args.output:
                 print(f"Configuration comparison saved to {args.output}")
@@ -90,11 +103,15 @@ def main(argv=None):
             print(f"Indexed {create_manifest(args.directory, dest)} sources: {dest}"); return 0
         if c == "serve":
             from .server import create_server
-            ws = args.workspace or ((args.target if args.target.is_dir() else args.target.parent) / "reviews.json")
+            ws = args.workspace
+            if ws is None and args.target is not None:
+                ws = (args.target if args.target.is_dir() else args.target.parent) / "reviews.json"
             tok = args.token if args.token is not None else (os.environ.get("WORKHORSE_TOKEN") or None)
-            server, session = create_server(args.target, baseline=args.baseline, workspace=ws, host=args.host, port=args.port, token=tok)
+            server, session = create_server(args.target, baseline=args.baseline, workspace=ws, host=args.host,
+                                            port=args.port, token=tok, workers=args.workers, cache_path=_cache_arg(args))
             url = f"http://{args.host}:{server.server_address[1]}/"
-            print(f"Workhorse interactive review ({len(session.submissions)} submissions) at {url}" + (" (token auth)" if tok else ""))
+            ws_note = f"workspace={ws}" if ws is not None else "workspace=in-memory"
+            print(f"Workhorse interactive review ({len(session.submissions)} submissions, {ws_note}) at {url}" + (" (token auth)" if tok else ""))
             if args.open:
                 webbrowser.open(url)
             try:
@@ -114,7 +131,8 @@ def main(argv=None):
         if c == "validate":
             print(f"Valid export: {len(subs)} submissions"); return 0
         opts = Options(**{k: getattr(args, k) for k in Options.__dataclass_fields__})
-        rep = compare(subs, opts, load_manifest(args.baseline) if args.baseline else [])
+        rep = compare(subs, opts, load_manifest(args.baseline) if args.baseline else [],
+                      workers=args.workers, cache_path=_cache_arg(args))
         write_reports(rep, args.output, args.force)
         print(f"Reviewed {len(subs)} submissions; {rep['summary']['flagged_pairs']} pairs met review thresholds.")
         print(f"Additional broad-only leads: {rep['summary']['additional_candidates']}")
