@@ -14,7 +14,8 @@ def _inventory(submissions):
     return sorted(({**s.metadata(), "sha256": sha256_text(s.source)} for s in submissions), key=lambda r: r["id"])
 
 
-def compare_configs(manifest: Path, options: Options = Options(), baseline: Path | None = None):
+def compare_configs(manifest: Path, options: Options = Options(), baseline: Path | None = None,
+                    *, workers: int | str = 1, cache_path: Path | None = None):
     """Run fixed ablations on one loaded source snapshot; never infer accuracy."""
     options.validate()
     if options.normalization != "relationships" or not options.corpus_filter:
@@ -25,8 +26,9 @@ def compare_configs(manifest: Path, options: Options = Options(), baseline: Path
     presets = {"current": options, "no_corpus_filter": replace(options, corpus_filter=False),
                "legacy_no_corpus_filter": replace(options, normalization="legacy", corpus_filter=False)}
     runs, outcomes = {}, defaultdict(dict)
+    extra = {"workers": workers, "cache_path": cache_path} if (workers != 1 or cache_path is not None) else {}
     for name, settings in presets.items():
-        rep = compare(submissions, settings, baselines)
+        rep = compare(submissions, settings, baselines, **extra)
         runs[name] = {"options": rep["options"], "summary": rep["summary"], "groups": rep["groups"],
                       "retrieval_groups": rep["retrieval_groups"],
                       "analysis": [{"id": r["id"], "status": r["analysis_status"], "note": r["analysis_note"]} for r in rep["submissions"]]}

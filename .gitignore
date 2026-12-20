@@ -14,3 +14,8 @@ reviews/
 # User-owned MOSS clients contain account identifiers.
 moss.pl
 moss-client*
+
+# Local caches and SQLite sidecar files.
+.workhorse-cache*
+*.sqlite-wal
+*.sqlite-shm

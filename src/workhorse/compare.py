@@ -1,12 +1,16 @@
-"""Indexed candidate discovery with cached features and fast live projection."""
+"""Indexed candidate discovery with cached features, parallel parsing, and fast projection."""
 
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 import math
+import os
+from pathlib import Path
 import platform
 import threading
 
 from . import __version__
+from .cache import AnalysisCache, make_cache_key
 from .imports import Submission
 from .io_utils import sha256_text
 from .tokens import fingerprints_from_values, tokenize_views
@@ -23,6 +27,21 @@ _BROAD_CAUTION = (
     "Broad retrieval only: this pair did not meet the selected binding-aware criteria. "
     "Its score and excerpts use flattened identifiers; inspect variable relationships and parser diagnostics."
 )
+
+
+def resolve_workers(workers: int | str = 1) -> int:
+    """Validate worker count; 'auto' picks min(8, cpu_count)."""
+    if isinstance(workers, str):
+        text = workers.strip().lower()
+        if text == "auto":
+            return max(1, min(8, os.cpu_count() or 1))
+        try:
+            workers = int(text)
+        except ValueError as exc:
+            raise ValueError("Workers must be a positive integer or 'auto'") from exc
+    if type(workers) is not int or workers < 1:
+        raise ValueError("Workers must be a positive integer or 'auto'")
+    return workers
 
 
 @dataclass(frozen=True)
@@ -49,18 +68,33 @@ class Options:
             raise ValueError("Token, fingerprint and capacity limits must be positive")
 
 
+def _analyze_batch(batch: list[tuple[str, str, str, int, int, bool, bool]]) -> list[tuple]:
+    """Top-level picklable worker analyzing a chunk of submissions."""
+    out = []
+    for sha, source, lang, k, window, need_rel, need_leg in batch:
+        rel_vals, leg_vals, raw_vals, lines, declined = tokenize_views(
+            source, lang, need_relationships=need_rel, need_legacy=need_leg,
+        )
+        rel_fp = fingerprints_from_values(rel_vals, k, window) if (need_rel and not declined) else {}
+        leg_fp = fingerprints_from_values(leg_vals, k, window) if need_leg else {}
+        out.append((sha, rel_vals, leg_vals, raw_vals, lines, declined, rel_fp, leg_fp))
+    return out
+
+
 class _Analyzed:
     __slots__ = ("sha256", "k", "window", "rel_vals", "leg_vals", "raw_vals", "lines",
                  "declined", "rel_fp", "leg_fp", "_raw_fp", "_raw_keys", "_source_lines")
 
-    def __init__(self, sha: str, source: str, lang: str, k: int, window: int, need_rel: bool, need_leg: bool):
+    def __init__(self, sha: str, k: int, window: int, rel_vals, leg_vals, raw_vals, lines, declined, rel_fp, leg_fp):
         self.sha256, self.k, self.window = sha, k, window
-        self.rel_vals, self.leg_vals, self.raw_vals, self.lines, self.declined = tokenize_views(
-            source, lang, need_relationships=need_rel, need_legacy=need_leg,
-        )
-        self.rel_fp = fingerprints_from_values(self.rel_vals, k, window) if (need_rel and not self.declined) else {}
-        self.leg_fp = fingerprints_from_values(self.leg_vals, k, window) if need_leg else {}
+        self.rel_vals, self.leg_vals, self.raw_vals, self.lines, self.declined = rel_vals, leg_vals, raw_vals, lines, declined
+        self.rel_fp, self.leg_fp = rel_fp, leg_fp
         self._raw_fp = self._raw_keys = self._source_lines = None
+
+    @classmethod
+    def from_tuple(cls, data: tuple, k: int, window: int) -> "_Analyzed":
+        sha, rel_vals, leg_vals, raw_vals, lines, declined, rel_fp, leg_fp = data
+        return cls(sha, k, window, rel_vals, leg_vals, raw_vals, lines, declined, rel_fp, leg_fp)
 
     def raw_keys(self) -> frozenset[int]:
         if self._raw_keys is None:
@@ -84,20 +118,76 @@ class _Analyzed:
         return self.raw_vals, self._raw_fp
 
 
-def _analyze(item: Submission, k: int, window: int, need_rel: bool, need_leg: bool, digest: str | None = None) -> _Analyzed:
-    sha = digest if digest is not None else sha256_text(item.source)
-    key = (sha, item.language, k, window, need_rel, need_leg)
+def _analyze_all(
+    items: list[Submission],
+    digests: list[str],
+    k: int,
+    window: int,
+    need_rel: bool,
+    need_leg: bool,
+    *,
+    workers: int = 1,
+    cache_path: Path | None = None,
+) -> list[_Analyzed]:
+    """Resolve analyses via memory cache -> SQLite disk cache -> optional worker pool."""
+    if not items:
+        return []
+    mem_keys = [(sha, item.language, k, window, need_rel, need_leg) for item, sha in zip(items, digests)]
+    resolved: dict[tuple, _Analyzed] = {}
+    misses: dict[tuple, tuple[str, Submission, str]] = {}
     with _CACHE_LOCK:
-        cached = _ANALYSIS_CACHE.get(key)
-        if cached is not None:
-            return cached
-    entry = _Analyzed(sha, item.source, item.language, k, window, need_rel, need_leg)
-    with _CACHE_LOCK:
-        if len(_ANALYSIS_CACHE) >= _CACHE_LIMIT:
-            for old in list(_ANALYSIS_CACHE)[:_CACHE_LIMIT // 2]:
-                del _ANALYSIS_CACHE[old]
-        _ANALYSIS_CACHE[key] = entry
-    return entry
+        for item, sha, mkey in zip(items, digests, mem_keys):
+            cached = _ANALYSIS_CACHE.get(mkey)
+            if cached is not None:
+                resolved[mkey] = cached
+            elif mkey not in misses:
+                misses[mkey] = (sha, item, make_cache_key(sha, item.language, k, window, need_rel, need_leg))
+
+    disk_cache = AnalysisCache(cache_path) if cache_path is not None else None
+    new_entries: dict[tuple, _Analyzed] = {}
+    new_disk: dict[str, tuple] = {}
+    if misses and disk_cache is not None:
+        disk_hits = disk_cache.get_many([info[2] for info in misses.values()])
+        for mkey, (_, _, dkey) in list(misses.items()):
+            payload = disk_hits.get(dkey)
+            if payload is not None:
+                entry = _Analyzed.from_tuple(payload, k, window)
+                resolved[mkey] = entry
+                new_entries[mkey] = entry
+                del misses[mkey]
+
+    if misses:
+        miss_keys = list(misses.keys())
+        tasks = [
+            (misses[mk][0], misses[mk][1].source, misses[mk][1].language, k, window, need_rel, need_leg)
+            for mk in miss_keys
+        ]
+        if workers > 1 and len(tasks) >= 64:
+            chunks = min(workers * 2, len(tasks))
+            size = math.ceil(len(tasks) / chunks)
+            batches = [tasks[i:i + size] for i in range(0, len(tasks), size)]
+            results = []
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for batch_out in pool.map(_analyze_batch, batches):
+                    results.extend(batch_out)
+        else:
+            results = _analyze_batch(tasks)
+        for mk, raw_tuple in zip(miss_keys, results):
+            entry = _Analyzed.from_tuple(raw_tuple, k, window)
+            resolved[mk] = entry
+            new_entries[mk] = entry
+            new_disk[misses[mk][2]] = raw_tuple
+
+    if new_entries:
+        with _CACHE_LOCK:
+            if len(_ANALYSIS_CACHE) + len(new_entries) > _CACHE_LIMIT:
+                drop = max(len(new_entries), _CACHE_LIMIT // 2)
+                for old in list(_ANALYSIS_CACHE)[:drop]:
+                    del _ANALYSIS_CACHE[old]
+            _ANALYSIS_CACHE.update(new_entries)
+    if new_disk and disk_cache is not None:
+        disk_cache.put_many(new_disk)
+    return [resolved[mk] for mk in mem_keys]
 
 
 def _evidence(src_a, src_b, va, vb, la, lb, fa, fb, shared, k):
@@ -193,10 +283,15 @@ def _build_group_state(submissions, analyzed, baseline_hashes, options: Options,
     return group_data, diagnostics, total, shift, low_mask
 
 
-def _baseline_hashes(baselines, k: int, window: int, mode: str):
+def _baseline_hashes(baselines, base_digests, k: int, window: int, mode: str, *, workers: int = 1, cache_path: Path | None = None):
     hashes = defaultdict(set)
-    for item in baselines or ():
-        entry = _analyze(item, k, window, mode == "relationships", mode == "legacy")
+    if not baselines:
+        return hashes
+    entries = _analyze_all(
+        baselines, base_digests, k, window, mode == "relationships", mode == "legacy",
+        workers=workers, cache_path=cache_path,
+    )
+    for item, entry in zip(baselines, entries):
         if entry.declined and (mode == "relationships" or not entry.raw_vals):
             raise ValueError(entry.declined)
         hashes[(item.task, item.language)].update(entry.view(mode)[1])
@@ -206,9 +301,12 @@ def _baseline_hashes(baselines, k: int, window: int, mode: str):
 class CorpusIndex:
     """Pre-analyzed corpus with cached candidate tables and memoized pair metrics."""
 
-    def __init__(self, submissions: list[Submission], baselines: list[Submission] | None = None):
+    def __init__(self, submissions: list[Submission], baselines: list[Submission] | None = None,
+                 *, workers: int | str = 1, cache_path: Path | None = None):
         self.submissions = list(submissions)
         self.baselines = list(baselines or [])
+        self.workers = resolve_workers(workers)
+        self.cache_path = Path(cache_path) if cache_path is not None else None
         self._id_to_idx = {s.id: idx for idx, s in enumerate(self.submissions)}
         self._groups: dict[tuple[str, str], list[int]] = defaultdict(list)
         self._author_ids, self._digests, amap = [], [], {}
@@ -216,6 +314,7 @@ class CorpusIndex:
             self._digests.append(sha256_text(item.source))
             self._groups[(item.task, item.language)].append(idx)
             self._author_ids.append(amap.setdefault(item.author, len(amap)))
+        self._base_digests = [sha256_text(b.source) for b in self.baselines]
         self._lock = threading.Lock()
         self._tables: dict[tuple, dict] = {}
 
@@ -240,12 +339,17 @@ class CorpusIndex:
                 return self._tables[key]
         mode = options.normalization
         do_broad = options.broad_retrieval and mode == "relationships"
-        analyzed = [_analyze(item, options.k, options.window, mode == "relationships",
-                             mode == "legacy" or do_broad, digest=sha)
-                    for item, sha in zip(self.submissions, self._digests)]
+        analyzed = _analyze_all(
+            self.submissions, self._digests, options.k, options.window,
+            mode == "relationships", mode == "legacy" or do_broad,
+            workers=self.workers, cache_path=self.cache_path,
+        )
+        base_hashes = _baseline_hashes(
+            self.baselines, self._base_digests, options.k, options.window, mode,
+            workers=self.workers, cache_path=self.cache_path,
+        )
         gdata, diag, cand_total, shift, low_mask = _build_group_state(
-            self.submissions, analyzed, _baseline_hashes(self.baselines, options.k, options.window, mode),
-            options, mode, self._groups, self._author_ids,
+            self.submissions, analyzed, base_hashes, options, mode, self._groups, self._author_ids,
         )
         p1_rows, p1_lookup = self._index_rows(gdata, shift, low_mask)
         p2_rows, p2_lookup, bgdata, retrieval_groups, broad_total = [], {}, [], [], 0
@@ -254,9 +358,12 @@ class CorpusIndex:
             if remaining < 1:
                 raise ValueError("Combined candidate budget exhausted before broad retrieval; increase --max-candidates")
             bopts = replace(options, normalization="legacy", broad_retrieval=False, max_candidates=remaining)
+            bbase = _baseline_hashes(
+                self.baselines, self._base_digests, options.k, options.window, "legacy",
+                workers=self.workers, cache_path=self.cache_path,
+            )
             bgdata, retrieval_groups, broad_total, bshift, bmask = _build_group_state(
-                self.submissions, analyzed, _baseline_hashes(self.baselines, options.k, options.window, "legacy"),
-                bopts, "legacy", self._groups, self._author_ids,
+                self.submissions, analyzed, bbase, bopts, "legacy", self._groups, self._author_ids,
             )
             p2_rows, p2_lookup = self._index_rows(bgdata, bshift, bmask)
         meta = []
@@ -269,17 +376,21 @@ class CorpusIndex:
         table = {"mode": mode, "do_broad": do_broad, "analyzed": analyzed, "gdata": gdata, "bgdata": bgdata,
                  "p1_rows": p1_rows, "p2_rows": p2_rows, "p1_lookup": p1_lookup, "p2_lookup": p2_lookup,
                  "diag": diag, "retrieval_groups": retrieval_groups, "cand_total": cand_total,
-                 "broad_total": broad_total, "shift": shift, "meta": meta, "pair_metrics": {}}
+                 "broad_total": broad_total, "shift": shift, "meta": meta, "pair_metrics": {}, "base_findings": {}}
         with self._lock:
             self._tables[key] = table
         return table
 
     def _materialize(self, table: dict, row: tuple, options: Options, *, is_broad: bool, include_evidence: bool) -> dict:
         pair_int, i, j, count, cont, gi = row
+        memo_key = (is_broad, pair_int)
+        if not include_evidence:
+            cached = table["base_findings"].get(memo_key)
+            if cached is not None:
+                return {**cached}
         mode = "legacy" if is_broad else table["mode"]
         task, language, n_auth, weights, retained, ret_len, weight_sum, _ = (table["bgdata"] if is_broad else table["gdata"])[gi]
         analyzed, sub_i, sub_j = table["analyzed"], self.submissions[i], self.submissions[j]
-        memo_key = (is_broad, pair_int)
         metrics = table["pair_metrics"].get(memo_key)
         shared = None
         if metrics is None or include_evidence:
@@ -306,7 +417,7 @@ class CorpusIndex:
             cautions.append("Few distinct retained fingerprints: a high percentage may describe little code.")
         if spans and max(s["tokens"] for s in spans) < 30:
             cautions.append("Only short representative matches; inspect whether the algorithm forces this structure.")
-        return {
+        result = {
             "left": sub_i.id, "right": sub_j.id, "task": task, "language": language,
             "containment": round(cont, 6), "jaccard": jaccard, "shared_fingerprints": count,
             "left_fingerprints": ret_len[i], "right_fingerprints": ret_len[j],
@@ -315,13 +426,20 @@ class CorpusIndex:
             "cautions": cautions, "evidence": spans,
             "category": "broad_candidate" if is_broad else "review_flag", "evidence_normalization": mode,
         }
+        if not include_evidence:
+            table["base_findings"][memo_key] = result
+            return {**result}
+        return result
 
     def project(self, options: Options = Options(), *, include_evidence: bool = True) -> dict:
         options.validate()
         table = self._get_table(options)
         th, ms = options.threshold, options.min_shared
+        cutoff = th - 1e-6
         findings, flagged_int = [], set()
         for row in table["p1_rows"]:
+            if round(row[4], 6) < cutoff:
+                break
             if row[4] < th:
                 continue
             if row[3] >= ms:
@@ -330,6 +448,8 @@ class CorpusIndex:
         additional = []
         if table["do_broad"]:
             for row in table["p2_rows"]:
+                if round(row[4], 6) < cutoff:
+                    break
                 if row[4] < th:
                     continue
                 if row[3] >= ms and row[0] not in flagged_int:
@@ -367,6 +487,7 @@ class CorpusIndex:
 
 
 def compare(submissions: list[Submission], options: Options = Options(),
-            baselines: list[Submission] | None = None) -> dict:
+            baselines: list[Submission] | None = None,
+            *, workers: int | str = 1, cache_path: Path | None = None) -> dict:
     """Separate broad retrieval leads from flags supported by the selected mode."""
-    return CorpusIndex(submissions, baselines).project(options, include_evidence=True)
+    return CorpusIndex(submissions, baselines, workers=workers, cache_path=cache_path).project(options, include_evidence=True)
