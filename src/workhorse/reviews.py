@@ -1,16 +1,49 @@
-"""Human judgments are stored separately from computed similarity scores."""
+"""Human judgments stored separately from computed scores (JSON or SQLite WAL)."""
 
 from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
 import re
+import sqlite3
 
 from .io_utils import document_digest, read_bounded, save_json, sha256_bytes
 
 STATES = ("unreviewed", "explained", "investigate")
 MAX_REPORT_BYTES = 50 * 1024 * 1024
 _HEX64 = re.compile(r"[a-f0-9]{64}")
+_SQLITE_SUFFIXES = (".sqlite", ".sqlite3", ".db")
+_SQLITE_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    "CREATE TABLE IF NOT EXISTS pairs ("
+    "pair_key TEXT PRIMARY KEY, left_id TEXT NOT NULL, right_id TEXT NOT NULL, "
+    "category TEXT NOT NULL, evidence_normalization TEXT NOT NULL, source_hashes TEXT NOT NULL, "
+    "status TEXT NOT NULL, note TEXT NOT NULL, contrary_evidence TEXT NOT NULL);",
+    "CREATE TABLE IF NOT EXISTS history ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, pair_key TEXT NOT NULL REFERENCES pairs(pair_key), "
+    "status TEXT NOT NULL, note TEXT NOT NULL, reviewer TEXT NOT NULL, "
+    "contrary_evidence TEXT NOT NULL, recorded_at TEXT NOT NULL);",
+)
+
+
+def is_sqlite_workspace(path: Path) -> bool:
+    return Path(path).suffix.lower() in _SQLITE_SUFFIXES
+
+
+def _connect_sqlite(path: Path, *, init_schema: bool = False) -> sqlite3.Connection:
+    path = Path(path)
+    if init_schema:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    if init_schema:
+        for stmt in _SQLITE_SCHEMA:
+            conn.execute(stmt)
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')")
+    return conn
 
 
 def _unit(v) -> bool:
@@ -117,6 +150,7 @@ def pair_key(left: dict, right: dict) -> str:
 
 
 def init_reviews(report_path: Path, output: Path) -> int:
+    output = Path(output)
     report = load_report(report_path)
     subs = {item["id"]: item for item in report["submissions"]}
     pairs = {
@@ -129,11 +163,71 @@ def init_reviews(report_path: Path, output: Path) -> int:
         }
         for f in report["findings"] + report.get("additional_candidates", [])
     }
+    if is_sqlite_workspace(output):
+        if output.exists():
+            raise FileExistsError(f"Review workspace already exists: {output}")
+        conn = _connect_sqlite(output, init_schema=True)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.executemany(
+                    "INSERT INTO pairs(pair_key, left_id, right_id, category, evidence_normalization, "
+                    "source_hashes, status, note, contrary_evidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(k, v["left"], v["right"], v["category"], v["evidence_normalization"],
+                      json.dumps(v["source_hashes"]), v["status"], v["note"], v["contrary_evidence"])
+                     for k, v in pairs.items()],
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+        return len(pairs)
     save_json(output, {"schema_version": 1, "pairs": pairs}, exclusive=True)
     return len(pairs)
 
 
+def _load_sqlite_reviews(path: Path) -> dict:
+    if not path.exists():
+        raise FileNotFoundError(f"Review workspace not found: {path}")
+    conn = _connect_sqlite(path, init_schema=False)
+    try:
+        try:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        except sqlite3.OperationalError as exc:
+            raise ValueError("Expected a version 1 Workhorse SQLite workspace") from exc
+        if not row or row[0] != "1":
+            raise ValueError("Expected a version 1 Workhorse SQLite workspace")
+        pairs: dict[str, dict] = {}
+        for k, lid, rid, cat, evn, shashes, st, note, contrary in conn.execute(
+            "SELECT pair_key, left_id, right_id, category, evidence_normalization, "
+            "source_hashes, status, note, contrary_evidence FROM pairs"
+        ):
+            if st not in STATES:
+                raise ValueError("Invalid review pair")
+            pairs[k] = {
+                "left": lid, "right": rid, "category": cat, "evidence_normalization": evn,
+                "source_hashes": json.loads(shashes), "status": st, "note": note,
+                "contrary_evidence": contrary, "history": [],
+            }
+        for k, st, note, reviewer, contrary, recorded_at in conn.execute(
+            "SELECT pair_key, status, note, reviewer, contrary_evidence, recorded_at FROM history ORDER BY id ASC"
+        ):
+            if k in pairs:
+                pairs[k]["history"].append({
+                    "status": st, "note": note, "reviewer": reviewer,
+                    "contrary_evidence": contrary, "recorded_at": recorded_at,
+                })
+        return {"schema_version": 1, "pairs": pairs}
+    finally:
+        conn.close()
+
+
 def load_reviews(path: Path) -> dict:
+    path = Path(path)
+    if is_sqlite_workspace(path):
+        return _load_sqlite_reviews(path)
     reviews = read_json(path)
     if not isinstance(reviews.get("pairs"), dict):
         raise ValueError("Expected a review workspace with pairs")
@@ -145,16 +239,86 @@ def load_reviews(path: Path) -> dict:
     return reviews
 
 
+def upsert_review_sqlite(path: Path, key: str, pair_meta: dict, entry: dict) -> dict:
+    """Atomically upsert a pair decision and append history in SQLite WAL mode."""
+    conn = _connect_sqlite(Path(path), init_schema=True)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO pairs(pair_key, left_id, right_id, category, evidence_normalization, "
+                "source_hashes, status, note, contrary_evidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (key, pair_meta["left"], pair_meta["right"], pair_meta["category"],
+                 pair_meta["evidence_normalization"], json.dumps(pair_meta["source_hashes"]),
+                 "unreviewed", "", ""),
+            )
+            conn.execute(
+                "UPDATE pairs SET status = ?, note = ?, contrary_evidence = ? WHERE pair_key = ?",
+                (entry["status"], entry["note"], entry["contrary_evidence"], key),
+            )
+            conn.execute(
+                "INSERT INTO history(pair_key, status, note, reviewer, contrary_evidence, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (key, entry["status"], entry["note"], entry["reviewer"], entry["contrary_evidence"], entry["recorded_at"]),
+            )
+            prow = conn.execute(
+                "SELECT left_id, right_id, category, evidence_normalization, source_hashes, status, note, contrary_evidence "
+                "FROM pairs WHERE pair_key = ?",
+                (key,),
+            ).fetchone()
+            hrows = conn.execute(
+                "SELECT status, note, reviewer, contrary_evidence, recorded_at FROM history WHERE pair_key = ? ORDER BY id ASC",
+                (key,),
+            ).fetchall()
+            conn.execute("COMMIT")
+            return {
+                "left": prow[0], "right": prow[1], "category": prow[2], "evidence_normalization": prow[3],
+                "source_hashes": json.loads(prow[4]), "status": prow[5], "note": prow[6], "contrary_evidence": prow[7],
+                "history": [{"status": r[0], "note": r[1], "reviewer": r[2], "contrary_evidence": r[3], "recorded_at": r[4]} for r in hrows],
+            }
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+
 def record_review(path: Path, key: str, status: str, note: str, reviewer: str, contrary_evidence: str = ""):
     if status not in STATES:
         raise ValueError(f"Unknown status; choose {', '.join(STATES)}")
     if not reviewer.strip() or (status != "unreviewed" and not note.strip()):
         raise ValueError("Reviewer is required; explained/investigate states require a note")
+    path = Path(path)
+    entry = {"status": status, "note": note.strip(), "reviewer": reviewer.strip(),
+             "contrary_evidence": contrary_evidence.strip(), "recorded_at": datetime.now(timezone.utc).isoformat()}
+    if is_sqlite_workspace(path):
+        if not path.exists():
+            raise FileNotFoundError(f"Review workspace not found: {path}")
+        conn = _connect_sqlite(path, init_schema=False)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "UPDATE pairs SET status = ?, note = ?, contrary_evidence = ? WHERE pair_key = ?",
+                    (entry["status"], entry["note"], entry["contrary_evidence"], key),
+                )
+                if cur.rowcount == 0:
+                    raise ValueError("Unknown pair key; use review-list to find the pair")
+                conn.execute(
+                    "INSERT INTO history(pair_key, status, note, reviewer, contrary_evidence, recorded_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (key, entry["status"], entry["note"], entry["reviewer"], entry["contrary_evidence"], entry["recorded_at"]),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+        return
     reviews = load_reviews(path)
     if key not in reviews["pairs"]:
         raise ValueError("Unknown pair key; use review-list to find the pair")
-    entry = {"status": status, "note": note.strip(), "reviewer": reviewer.strip(),
-             "contrary_evidence": contrary_evidence.strip(), "recorded_at": datetime.now(timezone.utc).isoformat()}
     item = reviews["pairs"][key]
     item.update({k: entry[k] for k in ("status", "note", "contrary_evidence")})
     item["history"].append(entry)

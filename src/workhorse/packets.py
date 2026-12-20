@@ -8,9 +8,9 @@ from pathlib import Path
 import zipfile
 
 from . import __version__
-from .io_utils import sha256_bytes
+from .io_utils import document_digest, sha256_bytes
 from .report import render_html
-from .reviews import load_report, load_reviews, pair_key
+from .reviews import is_sqlite_workspace, load_report, load_reviews, pair_key
 
 _README = (
     "Workhorse review packet\n\nSelected reviewed pairs only. Similarity is not a plagiarism finding.\n"
@@ -68,8 +68,11 @@ def build_packet_bytes(report: dict, reviews: dict, keys: list[str], report_sha2
 def export_packet(report_path: Path, workspace_path: Path, keys: list[str], output: Path) -> int:
     if output.suffix.lower() != ".zip":
         raise ValueError("Packet destination must use .zip")
+    workspace_path = Path(workspace_path)
     report, digest = load_report(report_path, with_digest=True)
-    data, count = build_packet_bytes(report, load_reviews(workspace_path), keys, digest, sha256_bytes(workspace_path.read_bytes()))
+    reviews = load_reviews(workspace_path)
+    ws_digest = document_digest(reviews) if is_sqlite_workspace(workspace_path) else sha256_bytes(workspace_path.read_bytes())
+    data, count = build_packet_bytes(report, reviews, keys, digest, ws_digest)
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("xb") as handle:
         handle.write(data)
