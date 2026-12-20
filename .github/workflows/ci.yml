@@ -25,6 +25,8 @@ jobs:
       - run: workhorse validate examples/demo/manifest.json
       - run: workhorse review examples/demo/manifest.json --output reports/demo
       - run: workhorse scan examples/demo/manifest.json --output reports/demo-scan
+      - run: workhorse scan examples/demo/manifest.json --cache reports/wh-cache.sqlite --workers 2 --output reports/demo-cached
+      - run: python -c "import json, threading; from urllib.request import urlopen; from workhorse.server import create_server; s, _ = create_server('examples/demo/manifest.json', host='127.0.0.1', port=0); t = threading.Thread(target=s.serve_forever, daemon=True); t.start(); u = f'http://127.0.0.1:{s.server_address[1]}'; assert json.loads(urlopen(u + '/api/health').read())['status'] == 'ok'; assert json.loads(urlopen(u + '/api/project?threshold=0.5').read())['total_matched'] == 1; s.shutdown(); s.server_close(); t.join(2)"
       - run: workhorse compare-configs examples/demo/manifest.json --output reports/demo/configuration-comparison.json
       - run: workhorse evaluate examples/benchmark/cases.json --output reports/demo/evaluation.json
       - run: workhorse-calibrate examples/benchmark/cases.json --thresholds 0.35 0.5 0.65 0.8 --output reports/demo/calibration.json
